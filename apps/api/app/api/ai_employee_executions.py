@@ -183,6 +183,7 @@ def list_executions(
     end_date: Optional[datetime] = Query(default=None),
     cursor_created_at: Optional[datetime] = Query(default=None),
     cursor_id: Optional[uuid.UUID] = Query(default=None),
+    include_total: bool = Query(default=True),
     current_user=Depends(require_admin),
     db: Session = Depends(get_db),
 ):
@@ -245,9 +246,12 @@ def list_executions(
         filters.append(
             AIEmployeeExecution.retry_count > 0
         )
-    total = db.execute(
-        select(func.count(AIEmployeeExecution.id)).where(*filters)
-    ).scalar_one()
+    total = None
+
+    if include_total:
+        total = db.execute(
+            select(func.count(AIEmployeeExecution.id)).where(*filters)
+        ).scalar_one()
     if cursor_created_at is not None and cursor_id is not None:
         cursor_condition = (
             tuple_(
@@ -279,15 +283,11 @@ def list_executions(
         query = query.offset((page - 1) * limit)
 
     query = query.limit(limit + 1)
-
     executions = db.execute(query).scalars().all()
-
     has_next_cursor = len(executions) > limit
-
     if has_next_cursor:
         executions = executions[:limit]
     next_cursor = None
-
     if has_next_cursor and executions:
         last_execution = executions[-1]
         next_cursor = {
@@ -298,10 +298,14 @@ def list_executions(
         "total": total,
         "page": page,
         "limit": limit,
-        "total_pages": (total + limit - 1) // limit,
+        "total_pages": (
+            (total + limit - 1) // limit
+            if total is not None
+            else None
+        ),
         "has_next": (
             has_next_cursor
-            if cursor_created_at is not None
+            if cursor_created_at is not None or total is None
             else page < (total + limit - 1) // limit
         ),
         "has_previous": page > 1,
