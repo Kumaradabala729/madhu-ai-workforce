@@ -1,8 +1,9 @@
 
 import uuid
+from uuid import UUID
 from datetime import datetime, timezone
 from typing import Optional
-
+from sqlalchemy import exists, or_
 from fastapi import (
     APIRouter,
     Depends,
@@ -228,16 +229,24 @@ def list_conversations(
         default=None,
         alias="status",
     ),
-    page: int = Query(default=1, ge=1),
+    channel: Optional[str] = Query(
+        default=None,
+        max_length=30,
+    ),
+    search: Optional[str] = Query(
+        default=None,
+        min_length=1,
+        max_length=200,
+    ),
     limit: int = Query(default=20, ge=1, le=100),
+    cursor_created_at: Optional[datetime] = Query(default=None),
+    cursor_id: Optional[str] = Query(default=None),
     current_user=Depends(require_admin),
     db: Session = Depends(get_db),
 ):
-
     organization_uuid = validate_organization_id(
         organization_id, current_user
     )
-
     employee_uuid = validate_employee_id(employee_id)
 
     employee = get_employee(
@@ -257,6 +266,23 @@ def list_conversations(
             detail="Invalid conversation status",
         )
 
+    if (cursor_created_at is None) != (cursor_id is None):
+        raise HTTPException(
+            status_code=422,
+            detail="Both cursor_created_at and cursor_id are required",
+        )
+
+    cursor_uuid = None
+
+    if cursor_id is not None:
+        try:
+            cursor_uuid = UUID(cursor_id)
+        except ValueError:
+            raise HTTPException(
+                status_code=422,
+                detail="Invalid cursor_id",
+            )
+
     filters = [
         Conversation.organization_id == organization_uuid,
         Conversation.ai_employee_id == employee.id,
@@ -267,9 +293,33 @@ def list_conversations(
             Conversation.status == conversation_status
         )
 
-    total = db.execute(
-        select(func.count(Conversation.id)).where(*filters)
-    ).scalar_one()
+    if channel is not None:
+        filters.append(
+            Conversation.channel == channel
+        )
+
+    if search is not None:
+        search_term = f"%{search.strip()}%"
+
+        filters.append(
+            exists(
+                select(Message.id).where(
+                    Message.conversation_id == Conversation.id,
+                    Message.content.ilike(search_term),
+                )
+            )
+        )
+
+    if cursor_created_at is not None:
+        filters.append(
+            or_(
+                Conversation.created_at < cursor_created_at,
+                (
+                    (Conversation.created_at == cursor_created_at)
+                    & (Conversation.id < cursor_uuid)
+                ),
+            )
+        )
 
     query = (
         select(Conversation)
@@ -278,19 +328,28 @@ def list_conversations(
             Conversation.created_at.desc(),
             Conversation.id.desc(),
         )
-        .offset((page - 1) * limit)
-        .limit(limit)
+        .limit(limit + 1)
     )
 
-    conversations = db.execute(query).scalars().all()
+    results = db.execute(query).scalars().all()
+
+    has_next = len(results) > limit
+    conversations = results[:limit]
+
+    next_cursor = None
+
+    if has_next and conversations:
+        last_conversation = conversations[-1]
+
+        next_cursor = {
+            "created_at": last_conversation.created_at.isoformat(),
+            "id": str(last_conversation.id),
+        }
 
     return {
-        "total": total,
-        "page": page,
         "limit": limit,
-        "total_pages": (total + limit - 1) // limit,
-        "has_next": page < (total + limit - 1) // limit,
-        "has_previous": page > 1,
+        "has_next": has_next,
+        "next_cursor": next_cursor,
         "conversations": [
             serialize_conversation(conversation)
             for conversation in conversations
@@ -465,12 +524,12 @@ def list_messages(
     organization_id: str,
     employee_id: str,
     conversation_id: str,
-    page: int = Query(default=1, ge=1),
     limit: int = Query(default=50, ge=1, le=100),
+    cursor_created_at: Optional[datetime] = Query(default=None),
+    cursor_id: Optional[str] = Query(default=None),
     current_user=Depends(require_admin),
     db: Session = Depends(get_db),
 ):
-
     organization_uuid = validate_organization_id(
         organization_id, current_user
     )
@@ -488,34 +547,70 @@ def list_messages(
         conversation_uuid,
     )
 
+    if (cursor_created_at is None) != (cursor_id is None):
+        raise HTTPException(
+            status_code=422,
+            detail="Both cursor_created_at and cursor_id are required",
+        )
+
+    cursor_uuid = None
+
+    if cursor_id is not None:
+        try:
+            cursor_uuid = UUID(cursor_id)
+        except ValueError:
+            raise HTTPException(
+                status_code=422,
+                detail="Invalid cursor_id",
+            )
+
     filters = [
         Message.conversation_id == conversation.id,
     ]
 
-    total = db.execute(
-        select(func.count(Message.id)).where(*filters)
-    ).scalar_one()
+    if cursor_created_at is not None:
+        filters.append(
+            or_(
+                Message.created_at < cursor_created_at,
+                (
+                    (Message.created_at == cursor_created_at)
+                    & (Message.id < cursor_uuid)
+                ),
+            )
+        )
 
     query = (
         select(Message)
         .where(*filters)
         .order_by(
-            Message.created_at.asc(),
-            Message.id.asc(),
+            Message.created_at.desc(),
+            Message.id.desc(),
         )
-        .offset((page - 1) * limit)
-        .limit(limit)
+        .limit(limit + 1)
     )
 
-    messages = db.execute(query).scalars().all()
+    results = db.execute(query).scalars().all()
+
+    has_next = len(results) > limit
+    messages = results[:limit]
+
+    next_cursor = None
+
+    if has_next and messages:
+        oldest_message = messages[-1]
+
+        next_cursor = {
+            "created_at": oldest_message.created_at.isoformat(),
+            "id": str(oldest_message.id),
+        }
+
+    # Return messages chronologically for chat display.
+    messages.reverse()
 
     return {
-        "total": total,
-        "page": page,
         "limit": limit,
-        "total_pages": (total + limit - 1) // limit,
-        "has_next": page < (total + limit - 1) // limit,
-        "has_previous": page > 1,
+        "has_next": has_next,
+        "next_cursor": next_cursor,
         "messages": [
             serialize_message(message)
             for message in messages

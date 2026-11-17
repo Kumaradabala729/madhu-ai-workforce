@@ -2,7 +2,7 @@
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 from uuid import UUID
-
+from datetime import datetime, timezone, timedelta
 from fastapi.testclient import TestClient
 
 from app.main import app
@@ -243,14 +243,12 @@ def test_create_conversation_rolls_back_on_database_failure():
 # LIST CONVERSATIONS
 # --------------------------------------------------
 
+
 def test_list_conversations_successfully():
     mock_db = MagicMock()
 
     employee_result = MagicMock()
     employee_result.scalar_one_or_none.return_value = make_employee()
-
-    count_result = MagicMock()
-    count_result.scalar_one.return_value = 1
 
     conversation_result = MagicMock()
     conversation_result.scalars.return_value.all.return_value = [
@@ -259,7 +257,6 @@ def test_list_conversations_successfully():
 
     mock_db.execute.side_effect = [
         employee_result,
-        count_result,
         conversation_result,
     ]
 
@@ -272,10 +269,9 @@ def test_list_conversations_successfully():
 
         data = response.json()
 
-        assert data["total"] == 1
-        assert data["page"] == 1
         assert data["limit"] == 20
-        assert data["total_pages"] == 1
+        assert data["has_next"] is False
+        assert data["next_cursor"] is None
         assert len(data["conversations"]) == 1
         assert data["conversations"][0]["channel"] == "web"
 
@@ -289,9 +285,6 @@ def test_list_conversations_supports_status_filter():
     employee_result = MagicMock()
     employee_result.scalar_one_or_none.return_value = make_employee()
 
-    count_result = MagicMock()
-    count_result.scalar_one.return_value = 1
-
     conversation_result = MagicMock()
     conversation_result.scalars.return_value.all.return_value = [
         make_conversation(status="closed")
@@ -299,7 +292,6 @@ def test_list_conversations_supports_status_filter():
 
     mock_db.execute.side_effect = [
         employee_result,
-        count_result,
         conversation_result,
     ]
 
@@ -312,11 +304,82 @@ def test_list_conversations_supports_status_filter():
         )
 
         assert response.status_code == 200
-        assert response.json()["total"] == 1
         assert response.json()["conversations"][0]["status"] == "closed"
 
-        count_query = mock_db.execute.call_args_list[1].args[0]
-        assert "conversations.status" in str(count_query)
+        query = mock_db.execute.call_args_list[1].args[0]
+        assert "conversations.status" in str(query)
+
+    finally:
+        teardown()
+
+
+def test_list_conversations_supports_channel_filter():
+    mock_db = MagicMock()
+
+    employee_result = MagicMock()
+    employee_result.scalar_one_or_none.return_value = make_employee()
+
+    conversation_result = MagicMock()
+    conversation_result.scalars.return_value.all.return_value = [
+        make_conversation()
+    ]
+
+    mock_db.execute.side_effect = [
+        employee_result,
+        conversation_result,
+    ]
+
+    setup_admin(mock_db)
+
+    try:
+        response = client.get(
+            base_url(),
+            params={"channel": "web"},
+        )
+
+        assert response.status_code == 200
+        assert len(response.json()["conversations"]) == 1
+
+        query = mock_db.execute.call_args_list[1].args[0]
+        assert "conversations.channel" in str(query)
+
+    finally:
+        teardown()
+
+
+def test_list_conversations_supports_search():
+    mock_db = MagicMock()
+
+    employee_result = MagicMock()
+    employee_result.scalar_one_or_none.return_value = make_employee()
+
+    conversation_result = MagicMock()
+    conversation_result.scalars.return_value.all.return_value = [
+        make_conversation()
+    ]
+
+    mock_db.execute.side_effect = [
+        employee_result,
+        conversation_result,
+    ]
+
+    setup_admin(mock_db)
+
+    try:
+        response = client.get(
+            base_url(),
+            params={"search": "Hello MADHU"},
+        )
+
+        assert response.status_code == 200
+        assert len(response.json()["conversations"]) == 1
+
+        query = mock_db.execute.call_args_list[1].args[0]
+        query_string = str(query)
+
+        assert "messages.content" in query_string
+        assert "LIKE" in query_string
+        assert "lower(" in query_string
 
     finally:
         teardown()
@@ -328,15 +391,11 @@ def test_list_conversations_returns_empty_results():
     employee_result = MagicMock()
     employee_result.scalar_one_or_none.return_value = make_employee()
 
-    count_result = MagicMock()
-    count_result.scalar_one.return_value = 0
-
     conversation_result = MagicMock()
     conversation_result.scalars.return_value.all.return_value = []
 
     mock_db.execute.side_effect = [
         employee_result,
-        count_result,
         conversation_result,
     ]
 
@@ -349,33 +408,38 @@ def test_list_conversations_returns_empty_results():
 
         data = response.json()
 
-        assert data["total"] == 0
-        assert data["total_pages"] == 0
         assert data["conversations"] == []
         assert data["has_next"] is False
-        assert data["has_previous"] is False
+        assert data["next_cursor"] is None
 
     finally:
         teardown()
 
 
-def test_list_conversations_supports_pagination():
+def test_list_conversations_supports_cursor_pagination():
     mock_db = MagicMock()
 
     employee_result = MagicMock()
     employee_result.scalar_one_or_none.return_value = make_employee()
 
-    count_result = MagicMock()
-    count_result.scalar_one.return_value = 12
+    created_at = datetime.now(timezone.utc)
+
+    first = make_conversation()
+    first.id = UUID("22222222-2222-4222-8222-222222222223")
+    first.created_at = created_at
+
+    second = make_conversation()
+    second.id = UUID("22222222-2222-4222-8222-222222222224")
+    second.created_at = created_at - timedelta(minutes=1)
 
     conversation_result = MagicMock()
     conversation_result.scalars.return_value.all.return_value = [
-        make_conversation()
+        first,
+        second,
     ]
 
     mock_db.execute.side_effect = [
         employee_result,
-        count_result,
         conversation_result,
     ]
 
@@ -384,23 +448,20 @@ def test_list_conversations_supports_pagination():
     try:
         response = client.get(
             base_url(),
-            params={"page": 2, "limit": 5},
+            params={"limit": 1},
         )
 
         assert response.status_code == 200
 
         data = response.json()
 
-        assert data["total"] == 12
-        assert data["page"] == 2
-        assert data["limit"] == 5
-        assert data["total_pages"] == 3
+        assert data["limit"] == 1
         assert data["has_next"] is True
-        assert data["has_previous"] is True
+        assert data["next_cursor"]["id"] == str(first.id)
+        assert len(data["conversations"]) == 1
 
     finally:
         teardown()
-
 
 
 def test_list_conversations_rejects_invalid_status():
@@ -426,19 +487,31 @@ def test_list_conversations_rejects_invalid_status():
         teardown()
 
 
-
 def test_list_conversations_rejects_invalid_pagination():
-    setup_admin()
+    mock_db = MagicMock()
+    mock_db.execute.return_value.scalar_one_or_none.return_value = (
+        make_employee()
+    )
+
+    setup_admin(mock_db)
 
     try:
         invalid_params = [
-            {"page": 0},
             {"limit": 0},
             {"limit": 101},
+            {"cursor_id": CONVERSATION_ID},
+            {
+                "cursor_created_at": "2026-11-17T10:00:00+00:00",
+                "cursor_id": "invalid-uuid",
+            },
         ]
 
         for params in invalid_params:
-            response = client.get(base_url(), params=params)
+            response = client.get(
+                base_url(),
+                params=params,
+            )
+
             assert response.status_code == 422
 
     finally:
@@ -738,9 +811,6 @@ def test_list_messages_successfully():
         make_conversation()
     )
 
-    count_result = MagicMock()
-    count_result.scalar_one.return_value = 1
-
     message_result = MagicMock()
     message_result.scalars.return_value.all.return_value = [
         make_message()
@@ -748,7 +818,6 @@ def test_list_messages_successfully():
 
     mock_db.execute.side_effect = [
         conversation_result,
-        count_result,
         message_result,
     ]
 
@@ -763,9 +832,9 @@ def test_list_messages_successfully():
 
         data = response.json()
 
-        assert data["total"] == 1
-        assert data["page"] == 1
         assert data["limit"] == 50
+        assert data["has_next"] is False
+        assert data["next_cursor"] is None
         assert len(data["messages"]) == 1
         assert data["messages"][0]["content"] == "Hello MADHU"
         assert data["messages"][0]["role"] == "user"
@@ -782,15 +851,11 @@ def test_list_messages_returns_empty_results():
         make_conversation()
     )
 
-    count_result = MagicMock()
-    count_result.scalar_one.return_value = 0
-
     message_result = MagicMock()
     message_result.scalars.return_value.all.return_value = []
 
     mock_db.execute.side_effect = [
         conversation_result,
-        count_result,
         message_result,
     ]
 
@@ -805,17 +870,15 @@ def test_list_messages_returns_empty_results():
 
         data = response.json()
 
-        assert data["total"] == 0
-        assert data["total_pages"] == 0
         assert data["messages"] == []
         assert data["has_next"] is False
-        assert data["has_previous"] is False
+        assert data["next_cursor"] is None
 
     finally:
         teardown()
 
 
-def test_list_messages_supports_pagination():
+def test_list_messages_supports_cursor_pagination():
     mock_db = MagicMock()
 
     conversation_result = MagicMock()
@@ -823,17 +886,24 @@ def test_list_messages_supports_pagination():
         make_conversation()
     )
 
-    count_result = MagicMock()
-    count_result.scalar_one.return_value = 120
+    created_at = datetime.now(timezone.utc)
+
+    newer = make_message()
+    newer.id = UUID("33333333-3333-4333-8333-333333333334")
+    newer.created_at = created_at
+
+    older = make_message()
+    older.id = UUID("33333333-3333-4333-8333-333333333335")
+    older.created_at = created_at - timedelta(minutes=1)
 
     message_result = MagicMock()
     message_result.scalars.return_value.all.return_value = [
-        make_message()
+        newer,
+        older,
     ]
 
     mock_db.execute.side_effect = [
         conversation_result,
-        count_result,
         message_result,
     ]
 
@@ -842,32 +912,43 @@ def test_list_messages_supports_pagination():
     try:
         response = client.get(
             f"{base_url()}/{CONVERSATION_ID}/messages",
-            params={"page": 2, "limit": 50},
+            params={"limit": 1},
         )
 
         assert response.status_code == 200
 
         data = response.json()
 
-        assert data["total"] == 120
-        assert data["page"] == 2
-        assert data["limit"] == 50
-        assert data["total_pages"] == 3
+        assert data["limit"] == 1
         assert data["has_next"] is True
-        assert data["has_previous"] is True
+        assert data["next_cursor"]["id"] == str(newer.id)
+        assert len(data["messages"]) == 1
 
     finally:
         teardown()
 
 
 def test_list_messages_rejects_invalid_pagination():
-    setup_admin()
+    mock_db = MagicMock()
+
+    conversation_result = MagicMock()
+    conversation_result.scalar_one_or_none.return_value = (
+        make_conversation()
+    )
+
+    mock_db.execute.return_value = conversation_result
+
+    setup_admin(mock_db)
 
     try:
         invalid_params = [
-            {"page": 0},
             {"limit": 0},
             {"limit": 101},
+            {"cursor_id": MESSAGE_ID},
+            {
+                "cursor_created_at": "2026-11-17T10:00:00+00:00",
+                "cursor_id": "invalid-uuid",
+            },
         ]
 
         for params in invalid_params:
