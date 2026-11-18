@@ -13,7 +13,7 @@ from fastapi import (
 )
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
-
+from app.services.conversation_summary import generate_conversation_summary
 from app.core.security import require_admin
 from app.db.session import get_db
 from app.models.ai_employee import AIEmployee
@@ -128,6 +128,7 @@ def get_conversation(
 # SERIALIZATION HELPERS
 # --------------------------------------------------
 
+
 def serialize_conversation(conversation: Conversation) -> dict:
     return {
         "id": str(conversation.id),
@@ -135,6 +136,11 @@ def serialize_conversation(conversation: Conversation) -> dict:
         "ai_employee_id": str(conversation.ai_employee_id),
         "status": conversation.status,
         "channel": conversation.channel,
+        "summary": conversation.summary,
+        "summary_updated_at": (
+            conversation.summary_updated_at.isoformat()
+            if conversation.summary_updated_at else None
+        ),
         "created_at": (
             conversation.created_at.isoformat()
             if conversation.created_at else None
@@ -144,6 +150,7 @@ def serialize_conversation(conversation: Conversation) -> dict:
             if conversation.updated_at else None
         ),
     }
+
 
 
 def serialize_message(message: Message) -> dict:
@@ -615,4 +622,122 @@ def list_messages(
             serialize_message(message)
             for message in messages
         ],
+    }
+
+# --------------------------------------------------
+# 7. GENERATE CONVERSATION SUMMARY
+# --------------------------------------------------
+
+@router.post("/{conversation_id}/summary")
+def create_conversation_summary(
+    organization_id: str,
+    employee_id: str,
+    conversation_id: str,
+    current_user=Depends(require_admin),
+    db: Session = Depends(get_db),
+):
+    organization_uuid = validate_organization_id(
+        organization_id,
+        current_user,
+    )
+
+    employee_uuid = validate_employee_id(employee_id)
+    conversation_uuid = validate_conversation_id(conversation_id)
+
+    conversation = get_conversation(
+        db,
+        organization_uuid,
+        employee_uuid,
+        conversation_uuid,
+    )
+
+    # Retrieve the latest 12 messages.
+    statement = (
+        select(Message)
+        .where(Message.conversation_id == conversation.id)
+        .order_by(
+            Message.created_at.desc(),
+            Message.id.desc(),
+        )
+        .limit(12)
+    )
+
+    messages = db.execute(statement).scalars().all()
+
+    if not messages:
+        raise HTTPException(
+            status_code=422,
+            detail="Cannot generate summary for an empty conversation",
+        )
+
+    # Restore chronological order before summarization.
+    messages.reverse()
+
+    summary = generate_conversation_summary(messages)
+
+    if not summary:
+        raise HTTPException(
+            status_code=422,
+            detail="Unable to generate summary from conversation messages",
+        )
+
+    conversation.summary = summary
+    conversation.summary_updated_at = datetime.now(timezone.utc)
+
+    try:
+        db.commit()
+        db.refresh(conversation)
+
+    except Exception:
+        db.rollback()
+        raise HTTPException(
+            status_code=500,
+            detail="Failed to save conversation summary",
+        )
+
+    return {
+        "conversation_id": str(conversation.id),
+        "summary": conversation.summary,
+        "summary_updated_at": (
+            conversation.summary_updated_at.isoformat()
+            if conversation.summary_updated_at else None
+        ),
+        "messages_used": len(messages),
+    }
+
+
+# --------------------------------------------------
+# 8. RETRIEVE CONVERSATION SUMMARY
+# --------------------------------------------------
+
+@router.get("/{conversation_id}/summary")
+def retrieve_conversation_summary(
+    organization_id: str,
+    employee_id: str,
+    conversation_id: str,
+    current_user=Depends(require_admin),
+    db: Session = Depends(get_db),
+):
+    organization_uuid = validate_organization_id(
+        organization_id,
+        current_user,
+    )
+
+    employee_uuid = validate_employee_id(employee_id)
+    conversation_uuid = validate_conversation_id(conversation_id)
+
+    conversation = get_conversation(
+        db,
+        organization_uuid,
+        employee_uuid,
+        conversation_uuid,
+    )
+
+    return {
+        "conversation_id": str(conversation.id),
+        "summary": conversation.summary,
+        "summary_updated_at": (
+            conversation.summary_updated_at.isoformat()
+            if conversation.summary_updated_at else None
+        ),
     }

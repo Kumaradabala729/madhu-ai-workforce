@@ -42,6 +42,8 @@ def make_conversation(status="active"):
         ai_employee_id=UUID(EMPLOYEE_ID),
         status=status,
         channel="web",
+        summary=None,
+        summary_updated_at=None,
         created_at=None,
         updated_at=None,
     )
@@ -958,6 +960,198 @@ def test_list_messages_rejects_invalid_pagination():
             )
 
             assert response.status_code == 422
+
+    finally:
+        teardown()
+# --------------------------------------------------
+# GENERATE CONVERSATION SUMMARY
+# --------------------------------------------------
+
+def test_generate_conversation_summary_successfully():
+    mock_db = MagicMock()
+    conversation = make_conversation()
+
+    conversation_result = MagicMock()
+    conversation_result.scalar_one_or_none.return_value = conversation
+
+    user_message = make_message()
+    user_message.role = "user"
+    user_message.content = "I need help with my order."
+
+    assistant_message = make_message()
+    assistant_message.role = "assistant"
+    assistant_message.content = "Sure, I can help you track your order."
+
+    message_result = MagicMock()
+    message_result.scalars.return_value.all.return_value = [
+        assistant_message,
+        user_message,
+    ]
+
+    mock_db.execute.side_effect = [
+        conversation_result,
+        message_result,
+    ]
+    mock_db.refresh.side_effect = lambda instance: None
+
+    setup_admin(mock_db)
+
+    try:
+        response = client.post(
+            f"{base_url()}/{CONVERSATION_ID}/summary"
+        )
+
+        assert response.status_code == 200
+
+        data = response.json()
+
+        assert data["conversation_id"] == CONVERSATION_ID
+        assert "User: I need help with my order." in data["summary"]
+        assert (
+            "Assistant: Sure, I can help you track your order."
+            in data["summary"]
+        )
+        assert data["messages_used"] == 2
+        assert data["summary_updated_at"] is not None
+
+        assert conversation.summary == data["summary"]
+        assert conversation.summary_updated_at is not None
+
+        mock_db.commit.assert_called_once()
+
+    finally:
+        teardown()
+
+
+def test_generate_conversation_summary_rejects_empty_conversation():
+    mock_db = MagicMock()
+
+    conversation_result = MagicMock()
+    conversation_result.scalar_one_or_none.return_value = (
+        make_conversation()
+    )
+
+    message_result = MagicMock()
+    message_result.scalars.return_value.all.return_value = []
+
+    mock_db.execute.side_effect = [
+        conversation_result,
+        message_result,
+    ]
+
+    setup_admin(mock_db)
+
+    try:
+        response = client.post(
+            f"{base_url()}/{CONVERSATION_ID}/summary"
+        )
+
+        assert response.status_code == 422
+        assert response.json()["detail"] == (
+            "Cannot generate summary for an empty conversation"
+        )
+
+        mock_db.commit.assert_not_called()
+
+    finally:
+        teardown()
+
+
+def test_generate_conversation_summary_returns_404_when_missing():
+    mock_db = MagicMock()
+    mock_db.execute.return_value.scalar_one_or_none.return_value = None
+
+    setup_admin(mock_db)
+
+    try:
+        response = client.post(
+            f"{base_url()}/{CONVERSATION_ID}/summary"
+        )
+
+        assert response.status_code == 404
+        assert response.json()["detail"] == "Conversation not found"
+
+    finally:
+        teardown()
+
+
+# --------------------------------------------------
+# RETRIEVE CONVERSATION SUMMARY
+# --------------------------------------------------
+
+def test_retrieve_conversation_summary_successfully():
+    mock_db = MagicMock()
+    conversation = make_conversation()
+
+    conversation.summary = (
+        "- User: I need help with my order.\n"
+        "- Assistant: Sure, I can help you track your order."
+    )
+    conversation.summary_updated_at = datetime.now(timezone.utc)
+
+    mock_db.execute.return_value.scalar_one_or_none.return_value = (
+        conversation
+    )
+
+    setup_admin(mock_db)
+
+    try:
+        response = client.get(
+            f"{base_url()}/{CONVERSATION_ID}/summary"
+        )
+
+        assert response.status_code == 200
+
+        data = response.json()
+
+        assert data["conversation_id"] == CONVERSATION_ID
+        assert data["summary"] == conversation.summary
+        assert data["summary_updated_at"] is not None
+
+    finally:
+        teardown()
+
+
+def test_retrieve_conversation_summary_when_not_generated():
+    mock_db = MagicMock()
+    conversation = make_conversation()
+
+    mock_db.execute.return_value.scalar_one_or_none.return_value = (
+        conversation
+    )
+
+    setup_admin(mock_db)
+
+    try:
+        response = client.get(
+            f"{base_url()}/{CONVERSATION_ID}/summary"
+        )
+
+        assert response.status_code == 200
+
+        data = response.json()
+
+        assert data["conversation_id"] == CONVERSATION_ID
+        assert data["summary"] is None
+        assert data["summary_updated_at"] is None
+
+    finally:
+        teardown()
+
+
+def test_retrieve_conversation_summary_returns_404_when_missing():
+    mock_db = MagicMock()
+    mock_db.execute.return_value.scalar_one_or_none.return_value = None
+
+    setup_admin(mock_db)
+
+    try:
+        response = client.get(
+            f"{base_url()}/{CONVERSATION_ID}/summary"
+        )
+
+        assert response.status_code == 404
+        assert response.json()["detail"] == "Conversation not found"
 
     finally:
         teardown()
