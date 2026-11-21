@@ -22,6 +22,7 @@ class LeadCreateRequest(BaseModel):
     status: LeadStatus = "new"
     source: str = Field(default="manual", min_length=1, max_length=30)
     notes: Optional[str] = None
+    assigned_to: Optional[str] = None
 
 
 class LeadUpdateRequest(BaseModel):
@@ -32,11 +33,13 @@ class LeadUpdateRequest(BaseModel):
     status: Optional[LeadStatus] = None
     source: Optional[str] = Field(default=None, min_length=1, max_length=30)
     notes: Optional[str] = None
+    assigned_to: Optional[str] = None
 
 
 class LeadResponse(BaseModel):
     id: str
     organization_id: str
+    assigned_to: Optional[str]
     name: str
     email: Optional[str]
     phone: Optional[str]

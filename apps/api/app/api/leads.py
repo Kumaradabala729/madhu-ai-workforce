@@ -9,6 +9,7 @@ from sqlalchemy.orm import Session
 from app.core.security import require_admin
 from app.db.session import get_db
 from app.models.lead import Lead
+from app.models.user import User
 from app.schemas.lead import LeadCreateRequest, LeadUpdateRequest
 
 
@@ -57,6 +58,39 @@ def validate_lead_id(lead_id: str) -> uuid.UUID:
         )
 
 
+def validate_assigned_user(
+    db: Session,
+    organization_uuid: uuid.UUID,
+    assigned_to: Optional[str],
+) -> Optional[uuid.UUID]:
+    """Validate that the assigned user belongs to the organization."""
+    if assigned_to is None:
+        return None
+
+    try:
+        user_uuid = uuid.UUID(assigned_to)
+    except (ValueError, TypeError, AttributeError):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid assigned user ID",
+        )
+
+    statement = select(User).where(
+        User.id == user_uuid,
+        User.organization_id == organization_uuid,
+    )
+
+    user = db.execute(statement).scalar_one_or_none()
+
+    if user is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Assigned user not found in this organization",
+        )
+
+    return user_uuid
+
+
 def validate_lead_status_transition(
     current_status: str,
     new_status: str,
@@ -82,6 +116,9 @@ def serialize_lead(lead: Lead) -> dict:
     return {
         "id": str(lead.id),
         "organization_id": str(lead.organization_id),
+        "assigned_to": (
+            str(lead.assigned_to) if lead.assigned_to else None
+        ),
         "name": lead.name,
         "email": lead.email,
         "phone": lead.phone,
@@ -153,8 +190,15 @@ def create_lead(
             detail="Source cannot be empty",
         )
 
+    assigned_to = validate_assigned_user(
+        db,
+        organization_uuid,
+        request.assigned_to,
+    )
+
     lead = Lead(
         organization_id=organization_uuid,
+        assigned_to=assigned_to,
         name=name,
         email=clean_optional_text(request.email),
         phone=clean_optional_text(request.phone),
@@ -185,10 +229,11 @@ def list_leads(
     limit: int = Query(default=20, ge=1, le=100),
     search: Optional[str] = Query(default=None, max_length=200),
     lead_status: Optional[str] = Query(default=None, alias="status"),
+    assigned_to: Optional[str] = Query(default=None),
     current_user=Depends(require_admin),
     db: Session = Depends(get_db),
 ):
-    """List organization leads with pagination, search, and status filtering."""
+    """List organization leads with pagination and filters."""
     organization_uuid = validate_organization_id(
         organization_id, current_user
     )
@@ -219,6 +264,14 @@ def list_leads(
                     Lead.company.ilike(search_pattern),
                 )
             )
+
+    if assigned_to is not None:
+        assigned_user_uuid = validate_assigned_user(
+            db,
+            organization_uuid,
+            assigned_to,
+        )
+        filters.append(Lead.assigned_to == assigned_user_uuid)
 
     count_statement = (
         select(func.count())
@@ -273,7 +326,7 @@ def update_lead(
     current_user=Depends(require_admin),
     db: Session = Depends(get_db),
 ):
-    """Update a lead's information."""
+    """Update lead information, including assignment."""
     organization_uuid = validate_organization_id(
         organization_id, current_user
     )
@@ -302,6 +355,13 @@ def update_lead(
         validate_lead_status_transition(
             lead.status,
             updates["status"],
+        )
+
+    if "assigned_to" in updates:
+        updates["assigned_to"] = validate_assigned_user(
+            db,
+            organization_uuid,
+            updates["assigned_to"],
         )
 
     for field in ("email", "phone", "company", "notes"):

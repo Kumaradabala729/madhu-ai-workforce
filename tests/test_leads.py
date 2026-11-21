@@ -37,10 +37,10 @@ def override_member():
         role="member",
     )
 
-
 def make_lead(
     lead_id=LEAD_ID,
     organization_id=ORG_ID,
+    assigned_to=None,
     name="Kumar",
     email="kumar@example.com",
     phone="9876543210",
@@ -52,6 +52,7 @@ def make_lead(
     return SimpleNamespace(
         id=UUID(lead_id),
         organization_id=UUID(organization_id),
+        assigned_to=assigned_to,
         name=name,
         email=email,
         phone=phone,
