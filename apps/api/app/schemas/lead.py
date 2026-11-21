@@ -1,8 +1,17 @@
 
 from datetime import datetime
-from typing import Optional
+from typing import Literal, Optional
 
 from pydantic import BaseModel, ConfigDict, Field
+
+
+LeadStatus = Literal[
+    "new",
+    "contacted",
+    "qualified",
+    "converted",
+    "lost",
+]
 
 
 class LeadCreateRequest(BaseModel):
@@ -10,7 +19,7 @@ class LeadCreateRequest(BaseModel):
     email: Optional[str] = Field(default=None, max_length=255)
     phone: Optional[str] = Field(default=None, max_length=30)
     company: Optional[str] = Field(default=None, max_length=150)
-    status: str = Field(default="new", min_length=1, max_length=30)
+    status: LeadStatus = "new"
     source: str = Field(default="manual", min_length=1, max_length=30)
     notes: Optional[str] = None
 
@@ -20,7 +29,7 @@ class LeadUpdateRequest(BaseModel):
     email: Optional[str] = Field(default=None, max_length=255)
     phone: Optional[str] = Field(default=None, max_length=30)
     company: Optional[str] = Field(default=None, max_length=150)
-    status: Optional[str] = Field(default=None, min_length=1, max_length=30)
+    status: Optional[LeadStatus] = None
     source: Optional[str] = Field(default=None, min_length=1, max_length=30)
     notes: Optional[str] = None
 

@@ -4,6 +4,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock
 from uuid import UUID
 
+import pytest
 from fastapi.testclient import TestClient
 
 from app.main import app
@@ -77,6 +78,11 @@ def base_url():
     return f"/api/organizations/{ORG_ID}/leads"
 
 
+# --------------------------------------------------
+# CREATE LEAD TESTS
+# --------------------------------------------------
+
+
 def test_create_lead_successfully():
     mock_db = MagicMock()
     lead = make_lead()
@@ -104,6 +110,7 @@ def test_create_lead_successfully():
 
         assert response.status_code == 201
         data = response.json()["lead"]
+
         assert data["name"] == "Kumar"
         assert data["email"] == "kumar@example.com"
         assert data["status"] == "new"
@@ -145,6 +152,26 @@ def test_admin_cannot_create_lead_for_another_organization():
         teardown()
 
 
+def test_create_lead_rejects_invalid_status():
+    mock_db = MagicMock()
+    setup_admin(mock_db)
+
+    try:
+        response = client.post(
+            base_url(),
+            json={
+                "name": "Kumar",
+                "status": "pending",
+            },
+        )
+
+        assert response.status_code == 422
+        mock_db.add.assert_not_called()
+        mock_db.commit.assert_not_called()
+    finally:
+        teardown()
+
+
 def test_member_cannot_manage_leads():
     app.dependency_overrides[get_current_user] = override_member
 
@@ -154,6 +181,11 @@ def test_member_cannot_manage_leads():
         assert response.status_code == 403
     finally:
         teardown()
+
+
+# --------------------------------------------------
+# LIST LEAD TESTS
+# --------------------------------------------------
 
 
 def test_list_leads_successfully():
@@ -214,6 +246,22 @@ def test_list_leads_with_search_and_status():
         teardown()
 
 
+def test_list_leads_rejects_invalid_status():
+    mock_db = MagicMock()
+    setup_admin(mock_db)
+
+    try:
+        response = client.get(
+            base_url(),
+            params={"status": "pending"},
+        )
+
+        assert response.status_code == 422
+        mock_db.execute.assert_not_called()
+    finally:
+        teardown()
+
+
 def test_list_leads_rejects_invalid_pagination():
     setup_admin()
 
@@ -223,6 +271,11 @@ def test_list_leads_rejects_invalid_pagination():
         assert response.status_code == 422
     finally:
         teardown()
+
+
+# --------------------------------------------------
+# RETRIEVE LEAD TESTS
+# --------------------------------------------------
 
 
 def test_retrieve_lead_successfully():
@@ -263,6 +316,11 @@ def test_retrieve_lead_returns_404_when_not_found():
         assert response.json()["detail"] == "Lead not found"
     finally:
         teardown()
+
+
+# --------------------------------------------------
+# UPDATE LEAD TESTS
+# --------------------------------------------------
 
 
 def test_update_lead_successfully():
@@ -328,6 +386,106 @@ def test_update_lead_with_empty_body_does_not_commit():
         teardown()
 
 
+def test_update_lead_rejects_invalid_status():
+    mock_db = MagicMock()
+    setup_admin(mock_db)
+
+    try:
+        response = client.patch(
+            f"{base_url()}/{LEAD_ID}",
+            json={"status": "pending"},
+        )
+
+        assert response.status_code == 422
+        mock_db.execute.assert_not_called()
+        mock_db.commit.assert_not_called()
+    finally:
+        teardown()
+
+
+@pytest.mark.parametrize(
+    "current_status,new_status",
+    [
+        ("new", "contacted"),
+        ("contacted", "qualified"),
+        ("contacted", "converted"),
+        ("qualified", "converted"),
+        ("lost", "new"),
+        ("lost", "contacted"),
+    ],
+)
+def test_update_lead_allows_valid_status_transitions(
+    current_status,
+    new_status,
+):
+    lead = make_lead(lead_status=current_status)
+
+    mock_db = MagicMock()
+    mock_db.execute.return_value.scalar_one_or_none.return_value = lead
+    setup_admin(mock_db)
+
+    try:
+        response = client.patch(
+            f"{base_url()}/{LEAD_ID}",
+            json={"status": new_status},
+        )
+
+        assert response.status_code == 200
+        assert response.json()["lead"]["status"] == new_status
+
+        mock_db.commit.assert_called_once()
+        mock_db.refresh.assert_called_once_with(lead)
+    finally:
+        teardown()
+
+
+def test_update_lead_rejects_invalid_status_transition():
+    lead = make_lead(lead_status="converted")
+
+    mock_db = MagicMock()
+    mock_db.execute.return_value.scalar_one_or_none.return_value = lead
+    setup_admin(mock_db)
+
+    try:
+        response = client.patch(
+            f"{base_url()}/{LEAD_ID}",
+            json={"status": "contacted"},
+        )
+
+        assert response.status_code == 422
+        assert "Cannot change lead status" in response.json()["detail"]
+
+        mock_db.commit.assert_not_called()
+        mock_db.refresh.assert_not_called()
+    finally:
+        teardown()
+
+
+def test_update_lead_allows_same_status():
+    lead = make_lead(lead_status="new")
+
+    mock_db = MagicMock()
+    mock_db.execute.return_value.scalar_one_or_none.return_value = lead
+    setup_admin(mock_db)
+
+    try:
+        response = client.patch(
+            f"{base_url()}/{LEAD_ID}",
+            json={"status": "new"},
+        )
+
+        assert response.status_code == 200
+        assert response.json()["lead"]["status"] == "new"
+        mock_db.commit.assert_called_once()
+    finally:
+        teardown()
+
+
+# --------------------------------------------------
+# DELETE LEAD TESTS
+# --------------------------------------------------
+
+
 def test_delete_lead_successfully():
     lead = make_lead()
     mock_db = MagicMock()
@@ -342,6 +500,11 @@ def test_delete_lead_successfully():
         mock_db.commit.assert_called_once()
     finally:
         teardown()
+
+
+# --------------------------------------------------
+# DATABASE FAILURE TESTS
+# --------------------------------------------------
 
 
 def test_create_lead_rolls_back_on_database_failure():

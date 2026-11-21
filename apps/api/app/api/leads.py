@@ -18,6 +18,15 @@ router = APIRouter(
 )
 
 
+LEAD_STATUS_TRANSITIONS = {
+    "new": {"contacted", "lost"},
+    "contacted": {"qualified", "converted", "lost"},
+    "qualified": {"contacted", "converted", "lost"},
+    "converted": set(),
+    "lost": {"new", "contacted"},
+}
+
+
 def validate_organization_id(organization_id: str, current_user):
     """Validate organization ID and enforce tenant isolation."""
     try:
@@ -45,6 +54,26 @@ def validate_lead_id(lead_id: str) -> uuid.UUID:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Invalid lead ID",
+        )
+
+
+def validate_lead_status_transition(
+    current_status: str,
+    new_status: str,
+) -> None:
+    """Validate whether a lead can move to another status."""
+    if current_status == new_status:
+        return
+
+    allowed_statuses = LEAD_STATUS_TRANSITIONS.get(current_status, set())
+
+    if new_status not in allowed_statuses:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=(
+                f"Cannot change lead status from '{current_status}' "
+                f"to '{new_status}'"
+            ),
         )
 
 
@@ -109,19 +138,13 @@ def create_lead(
     )
 
     name = request.name.strip()
-    lead_status = request.status.strip()
+    lead_status = request.status
     source = request.source.strip()
 
     if not name:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail="Name cannot be empty",
-        )
-
-    if not lead_status:
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-            detail="Status cannot be empty",
         )
 
     if not source:
@@ -175,10 +198,10 @@ def list_leads(
     if lead_status is not None:
         lead_status = lead_status.strip()
 
-        if not lead_status:
+        if lead_status not in LEAD_STATUS_TRANSITIONS:
             raise HTTPException(
                 status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-                detail="Status cannot be empty",
+                detail="Invalid lead status",
             )
 
         filters.append(Lead.status == lead_status)
@@ -263,7 +286,7 @@ def update_lead(
     if not updates:
         return {"lead": serialize_lead(lead)}
 
-    for field in ("name", "status", "source"):
+    for field in ("name", "source"):
         if field in updates:
             value = updates[field]
 
@@ -274,6 +297,12 @@ def update_lead(
                 )
 
             updates[field] = value.strip()
+
+    if "status" in updates and updates["status"] is not None:
+        validate_lead_status_transition(
+            lead.status,
+            updates["status"],
+        )
 
     for field in ("email", "phone", "company", "notes"):
         if field in updates:
