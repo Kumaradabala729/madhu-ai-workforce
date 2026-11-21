@@ -1,0 +1,41 @@
+
+from datetime import datetime
+from typing import Optional
+
+from pydantic import BaseModel, ConfigDict, Field
+
+
+class LeadCreateRequest(BaseModel):
+    name: str = Field(min_length=1, max_length=150)
+    email: Optional[str] = Field(default=None, max_length=255)
+    phone: Optional[str] = Field(default=None, max_length=30)
+    company: Optional[str] = Field(default=None, max_length=150)
+    status: str = Field(default="new", min_length=1, max_length=30)
+    source: str = Field(default="manual", min_length=1, max_length=30)
+    notes: Optional[str] = None
+
+
+class LeadUpdateRequest(BaseModel):
+    name: Optional[str] = Field(default=None, min_length=1, max_length=150)
+    email: Optional[str] = Field(default=None, max_length=255)
+    phone: Optional[str] = Field(default=None, max_length=30)
+    company: Optional[str] = Field(default=None, max_length=150)
+    status: Optional[str] = Field(default=None, min_length=1, max_length=30)
+    source: Optional[str] = Field(default=None, min_length=1, max_length=30)
+    notes: Optional[str] = None
+
+
+class LeadResponse(BaseModel):
+    id: str
+    organization_id: str
+    name: str
+    email: Optional[str]
+    phone: Optional[str]
+    company: Optional[str]
+    status: str
+    source: str
+    notes: Optional[str]
+    created_at: datetime
+    updated_at: datetime
+
+    model_config = ConfigDict(from_attributes=True)

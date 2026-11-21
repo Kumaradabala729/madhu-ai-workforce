@@ -1,0 +1,399 @@
+
+from datetime import datetime, timezone
+from types import SimpleNamespace
+from unittest.mock import MagicMock
+from uuid import UUID
+
+from fastapi.testclient import TestClient
+
+from app.main import app
+from app.core.security import get_current_user, require_admin
+from app.db.session import get_db
+
+
+client = TestClient(app)
+
+ORG_ID = "efdfb6e6-0184-4ff6-9bbb-6a99a57b1fc8"
+OTHER_ORG_ID = "9b84ee15-28a4-4ed3-9719-09af9038f451"
+ADMIN_ID = "f00ccf60-0f09-47ba-ae67-2c7eb2b0d245"
+LEAD_ID = "22222222-2222-4222-8222-222222222222"
+
+NOW = datetime.now(timezone.utc)
+
+
+def override_admin():
+    return SimpleNamespace(
+        id=UUID(ADMIN_ID),
+        organization_id=UUID(ORG_ID),
+        role="admin",
+    )
+
+
+def override_member():
+    return SimpleNamespace(
+        id=UUID("04d10d2d-c299-4799-96ef-3f0026f4a3fa"),
+        organization_id=UUID(ORG_ID),
+        role="member",
+    )
+
+
+def make_lead(
+    lead_id=LEAD_ID,
+    organization_id=ORG_ID,
+    name="Kumar",
+    email="kumar@example.com",
+    phone="9876543210",
+    company="MADHU",
+    lead_status="new",
+    source="manual",
+    notes="Interested customer",
+):
+    return SimpleNamespace(
+        id=UUID(lead_id),
+        organization_id=UUID(organization_id),
+        name=name,
+        email=email,
+        phone=phone,
+        company=company,
+        status=lead_status,
+        source=source,
+        notes=notes,
+        created_at=NOW,
+        updated_at=NOW,
+    )
+
+
+def setup_admin(mock_db=None):
+    app.dependency_overrides[require_admin] = override_admin
+    if mock_db is not None:
+        app.dependency_overrides[get_db] = lambda: mock_db
+
+
+def teardown():
+    app.dependency_overrides.clear()
+
+
+def base_url():
+    return f"/api/organizations/{ORG_ID}/leads"
+
+
+def test_create_lead_successfully():
+    mock_db = MagicMock()
+    lead = make_lead()
+
+    def assign_lead_id(instance):
+        instance.id = lead.id
+        instance.organization_id = UUID(ORG_ID)
+        instance.created_at = NOW
+        instance.updated_at = NOW
+
+    mock_db.add.side_effect = assign_lead_id
+    setup_admin(mock_db)
+
+    try:
+        response = client.post(
+            base_url(),
+            json={
+                "name": "Kumar",
+                "email": "kumar@example.com",
+                "phone": "9876543210",
+                "company": "MADHU",
+                "notes": "Interested customer",
+            },
+        )
+
+        assert response.status_code == 201
+        data = response.json()["lead"]
+        assert data["name"] == "Kumar"
+        assert data["email"] == "kumar@example.com"
+        assert data["status"] == "new"
+        assert data["source"] == "manual"
+
+        mock_db.add.assert_called_once()
+        mock_db.commit.assert_called_once()
+        mock_db.refresh.assert_called_once()
+    finally:
+        teardown()
+
+
+def test_create_lead_rejects_invalid_organization_id():
+    setup_admin()
+
+    try:
+        response = client.post(
+            "/api/organizations/not-a-uuid/leads",
+            json={"name": "Kumar"},
+        )
+
+        assert response.status_code == 400
+        assert response.json()["detail"] == "Invalid organization ID"
+    finally:
+        teardown()
+
+
+def test_admin_cannot_create_lead_for_another_organization():
+    setup_admin()
+
+    try:
+        response = client.post(
+            f"/api/organizations/{OTHER_ORG_ID}/leads",
+            json={"name": "Kumar"},
+        )
+
+        assert response.status_code == 403
+    finally:
+        teardown()
+
+
+def test_member_cannot_manage_leads():
+    app.dependency_overrides[get_current_user] = override_member
+
+    try:
+        response = client.get(base_url())
+
+        assert response.status_code == 403
+    finally:
+        teardown()
+
+
+def test_list_leads_successfully():
+    mock_db = MagicMock()
+
+    count_result = MagicMock()
+    count_result.scalar_one.return_value = 1
+
+    leads_result = MagicMock()
+    leads_result.scalars.return_value.all.return_value = [make_lead()]
+
+    mock_db.execute.side_effect = [count_result, leads_result]
+    setup_admin(mock_db)
+
+    try:
+        response = client.get(base_url())
+
+        assert response.status_code == 200
+        data = response.json()
+
+        assert data["total"] == 1
+        assert data["page"] == 1
+        assert data["limit"] == 20
+        assert data["total_pages"] == 1
+        assert data["leads"][0]["name"] == "Kumar"
+    finally:
+        teardown()
+
+
+def test_list_leads_with_search_and_status():
+    mock_db = MagicMock()
+
+    count_result = MagicMock()
+    count_result.scalar_one.return_value = 1
+
+    leads_result = MagicMock()
+    leads_result.scalars.return_value.all.return_value = [make_lead()]
+
+    mock_db.execute.side_effect = [count_result, leads_result]
+    setup_admin(mock_db)
+
+    try:
+        response = client.get(
+            base_url(),
+            params={
+                "search": "Kumar",
+                "status": "new",
+                "page": 1,
+                "limit": 10,
+            },
+        )
+
+        assert response.status_code == 200
+        assert response.json()["total"] == 1
+        assert response.json()["leads"][0]["status"] == "new"
+        assert mock_db.execute.call_count == 2
+    finally:
+        teardown()
+
+
+def test_list_leads_rejects_invalid_pagination():
+    setup_admin()
+
+    try:
+        response = client.get(base_url(), params={"page": 0})
+
+        assert response.status_code == 422
+    finally:
+        teardown()
+
+
+def test_retrieve_lead_successfully():
+    mock_db = MagicMock()
+    mock_db.execute.return_value.scalar_one_or_none.return_value = make_lead()
+    setup_admin(mock_db)
+
+    try:
+        response = client.get(f"{base_url()}/{LEAD_ID}")
+
+        assert response.status_code == 200
+        assert response.json()["lead"]["name"] == "Kumar"
+    finally:
+        teardown()
+
+
+def test_retrieve_lead_rejects_invalid_lead_id():
+    setup_admin()
+
+    try:
+        response = client.get(f"{base_url()}/not-a-uuid")
+
+        assert response.status_code == 400
+        assert response.json()["detail"] == "Invalid lead ID"
+    finally:
+        teardown()
+
+
+def test_retrieve_lead_returns_404_when_not_found():
+    mock_db = MagicMock()
+    mock_db.execute.return_value.scalar_one_or_none.return_value = None
+    setup_admin(mock_db)
+
+    try:
+        response = client.get(f"{base_url()}/{LEAD_ID}")
+
+        assert response.status_code == 404
+        assert response.json()["detail"] == "Lead not found"
+    finally:
+        teardown()
+
+
+def test_update_lead_successfully():
+    lead = make_lead()
+    mock_db = MagicMock()
+    mock_db.execute.return_value.scalar_one_or_none.return_value = lead
+    setup_admin(mock_db)
+
+    try:
+        response = client.patch(
+            f"{base_url()}/{LEAD_ID}",
+            json={
+                "name": "Kumar Updated",
+                "status": "contacted",
+            },
+        )
+
+        assert response.status_code == 200
+        data = response.json()["lead"]
+
+        assert data["name"] == "Kumar Updated"
+        assert data["status"] == "contacted"
+
+        mock_db.commit.assert_called_once()
+        mock_db.refresh.assert_called_once_with(lead)
+    finally:
+        teardown()
+
+
+def test_update_lead_rejects_empty_name():
+    lead = make_lead()
+    mock_db = MagicMock()
+    mock_db.execute.return_value.scalar_one_or_none.return_value = lead
+    setup_admin(mock_db)
+
+    try:
+        response = client.patch(
+            f"{base_url()}/{LEAD_ID}",
+            json={"name": "   "},
+        )
+
+        assert response.status_code == 422
+        mock_db.commit.assert_not_called()
+    finally:
+        teardown()
+
+
+def test_update_lead_with_empty_body_does_not_commit():
+    lead = make_lead()
+    mock_db = MagicMock()
+    mock_db.execute.return_value.scalar_one_or_none.return_value = lead
+    setup_admin(mock_db)
+
+    try:
+        response = client.patch(
+            f"{base_url()}/{LEAD_ID}",
+            json={},
+        )
+
+        assert response.status_code == 200
+        mock_db.commit.assert_not_called()
+    finally:
+        teardown()
+
+
+def test_delete_lead_successfully():
+    lead = make_lead()
+    mock_db = MagicMock()
+    mock_db.execute.return_value.scalar_one_or_none.return_value = lead
+    setup_admin(mock_db)
+
+    try:
+        response = client.delete(f"{base_url()}/{LEAD_ID}")
+
+        assert response.status_code == 204
+        mock_db.delete.assert_called_once_with(lead)
+        mock_db.commit.assert_called_once()
+    finally:
+        teardown()
+
+
+def test_create_lead_rolls_back_on_database_failure():
+    mock_db = MagicMock()
+    mock_db.commit.side_effect = Exception("database failure")
+    setup_admin(mock_db)
+
+    try:
+        response = client.post(
+            base_url(),
+            json={"name": "Kumar"},
+        )
+
+        assert response.status_code == 500
+        assert response.json()["detail"] == "Failed to create lead"
+        mock_db.rollback.assert_called_once()
+    finally:
+        teardown()
+
+
+def test_update_lead_rolls_back_on_database_failure():
+    lead = make_lead()
+    mock_db = MagicMock()
+    mock_db.execute.return_value.scalar_one_or_none.return_value = lead
+    mock_db.commit.side_effect = Exception("database failure")
+    setup_admin(mock_db)
+
+    try:
+        response = client.patch(
+            f"{base_url()}/{LEAD_ID}",
+            json={"name": "Updated Kumar"},
+        )
+
+        assert response.status_code == 500
+        assert response.json()["detail"] == "Failed to update lead"
+        mock_db.rollback.assert_called_once()
+    finally:
+        teardown()
+
+
+def test_delete_lead_rolls_back_on_database_failure():
+    lead = make_lead()
+    mock_db = MagicMock()
+    mock_db.execute.return_value.scalar_one_or_none.return_value = lead
+    mock_db.commit.side_effect = Exception("database failure")
+    setup_admin(mock_db)
+
+    try:
+        response = client.delete(f"{base_url()}/{LEAD_ID}")
+
+        assert response.status_code == 500
+        assert response.json()["detail"] == "Failed to delete lead"
+        mock_db.rollback.assert_called_once()
+    finally:
+        teardown()

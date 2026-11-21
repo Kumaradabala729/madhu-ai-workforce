@@ -1,4 +1,3 @@
-
 from app.models.ai_employee import AIEmployee
 from app.models.ai_employee_execution import AIEmployeeExecution
 from app.models.conversation import Conversation
@@ -6,6 +5,7 @@ from app.models.invitation import OrganizationInvitation
 from app.models.message import Message
 from app.models.organization import Organization
 from app.models.user import User
+from app.models.lead import Lead
 
 __all__ = [
     "AIEmployee",
@@ -15,4 +15,5 @@ __all__ = [
     "Organization",
     "User",
     "OrganizationInvitation",
+    "Lead",
 ]
