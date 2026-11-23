@@ -6,7 +6,7 @@ from app.models.message import Message
 from app.models.organization import Organization
 from app.models.user import User
 from app.models.lead import Lead
-
+from app.models.lead_activity import LeadActivity
 __all__ = [
     "AIEmployee",
     "AIEmployeeExecution",
@@ -16,4 +16,5 @@ __all__ = [
     "User",
     "OrganizationInvitation",
     "Lead",
+    "LeadActivity",
 ]

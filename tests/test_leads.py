@@ -3,10 +3,10 @@ from datetime import datetime, timezone
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 from uuid import UUID
-
+from app.models.lead_activity import LeadActivity
 import pytest
 from fastapi.testclient import TestClient
-
+from app.models.lead import Lead
 from app.main import app
 from app.core.security import get_current_user, require_admin
 from app.db.session import get_db
@@ -89,10 +89,11 @@ def test_create_lead_successfully():
     lead = make_lead()
 
     def assign_lead_id(instance):
-        instance.id = lead.id
-        instance.organization_id = UUID(ORG_ID)
-        instance.created_at = NOW
-        instance.updated_at = NOW
+        if isinstance(instance, Lead):
+            instance.id = lead.id
+            instance.organization_id = UUID(ORG_ID)
+            instance.created_at = NOW
+            instance.updated_at = NOW
 
     mock_db.add.side_effect = assign_lead_id
     setup_admin(mock_db)
@@ -117,7 +118,7 @@ def test_create_lead_successfully():
         assert data["status"] == "new"
         assert data["source"] == "manual"
 
-        mock_db.add.assert_called_once()
+        assert mock_db.add.call_count == 2
         mock_db.commit.assert_called_once()
         mock_db.refresh.assert_called_once()
     finally:
@@ -726,5 +727,164 @@ def test_delete_lead_rolls_back_on_database_failure():
         assert response.status_code == 500
         assert response.json()["detail"] == "Failed to delete lead"
         mock_db.rollback.assert_called_once()
+    finally:
+        teardown()
+
+# --------------------------------------------------
+# LEAD ACTIVITY HISTORY TESTS
+# --------------------------------------------------
+
+
+def test_list_lead_activities_successfully():
+    mock_db = MagicMock()
+    lead = make_lead()
+
+    activity = SimpleNamespace(
+        id=UUID("33333333-3333-4333-8333-333333333333"),
+        organization_id=UUID(ORG_ID),
+        lead_id=UUID(LEAD_ID),
+        user_id=UUID(ADMIN_ID),
+        activity_type="created",
+        description="Lead 'Kumar' was created",
+        activity_metadata={"status": "new"},
+        created_at=NOW,
+    )
+
+    lead_result = MagicMock()
+    lead_result.scalar_one_or_none.return_value = lead
+
+    count_result = MagicMock()
+    count_result.scalar_one.return_value = 1
+
+    activities_result = MagicMock()
+    activities_result.scalars.return_value.all.return_value = [activity]
+
+    mock_db.execute.side_effect = [
+        lead_result,
+        count_result,
+        activities_result,
+    ]
+
+    setup_admin(mock_db)
+
+    try:
+        response = client.get(
+            f"{base_url()}/{LEAD_ID}/activities"
+        )
+
+        assert response.status_code == 200
+
+        data = response.json()
+
+        assert data["total"] == 1
+        assert data["page"] == 1
+        assert data["limit"] == 20
+        assert data["total_pages"] == 1
+        assert len(data["activities"]) == 1
+
+        returned_activity = data["activities"][0]
+
+        assert returned_activity["lead_id"] == LEAD_ID
+        assert returned_activity["activity_type"] == "created"
+        assert returned_activity["description"] == (
+            "Lead 'Kumar' was created"
+        )
+        assert returned_activity["metadata"] == {"status": "new"}
+        assert returned_activity["user_id"] == ADMIN_ID
+
+    finally:
+        teardown()
+
+
+def test_list_lead_activities_rejects_invalid_lead_id():
+    mock_db = MagicMock()
+    setup_admin(mock_db)
+
+    try:
+        response = client.get(
+            f"{base_url()}/invalid-id/activities"
+        )
+
+        assert response.status_code == 400
+        assert response.json()["detail"] == "Invalid lead ID"
+        mock_db.execute.assert_not_called()
+
+    finally:
+        teardown()
+
+
+def test_list_lead_activities_rejects_missing_lead():
+    mock_db = MagicMock()
+    mock_db.execute.return_value.scalar_one_or_none.return_value = None
+
+    setup_admin(mock_db)
+
+    try:
+        response = client.get(
+            f"{base_url()}/{LEAD_ID}/activities"
+        )
+
+        assert response.status_code == 404
+        assert response.json()["detail"] == "Lead not found"
+
+    finally:
+        teardown()
+
+
+def test_list_lead_activities_rejects_other_organization():
+    mock_db = MagicMock()
+    setup_admin(mock_db)
+
+    try:
+        response = client.get(
+            f"/api/organizations/{OTHER_ORG_ID}/leads/"
+            f"{LEAD_ID}/activities"
+        )
+
+        assert response.status_code == 403
+        assert response.json()["detail"] == (
+            "Access denied to this organization"
+        )
+        mock_db.execute.assert_not_called()
+
+    finally:
+        teardown()
+
+
+def test_list_lead_activities_supports_pagination():
+    mock_db = MagicMock()
+
+    lead_result = MagicMock()
+    lead_result.scalar_one_or_none.return_value = make_lead()
+
+    count_result = MagicMock()
+    count_result.scalar_one.return_value = 45
+
+    activities_result = MagicMock()
+    activities_result.scalars.return_value.all.return_value = []
+
+    mock_db.execute.side_effect = [
+        lead_result,
+        count_result,
+        activities_result,
+    ]
+
+    setup_admin(mock_db)
+
+    try:
+        response = client.get(
+            f"{base_url()}/{LEAD_ID}/activities?page=2&limit=10"
+        )
+
+        assert response.status_code == 200
+
+        data = response.json()
+
+        assert data["total"] == 45
+        assert data["page"] == 2
+        assert data["limit"] == 10
+        assert data["total_pages"] == 5
+        assert data["activities"] == []
+
     finally:
         teardown()

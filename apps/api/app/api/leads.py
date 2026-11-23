@@ -5,7 +5,7 @@ from typing import Optional
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
-
+from app.models.lead_activity import LeadActivity
 from app.core.security import require_admin
 from app.db.session import get_db
 from app.models.lead import Lead
@@ -130,6 +130,21 @@ def serialize_lead(lead: Lead) -> dict:
         "updated_at": lead.updated_at,
     }
 
+def serialize_lead_activity(activity: LeadActivity) -> dict:
+    """Serialize a lead activity for API responses."""
+    return {
+        "id": str(activity.id),
+        "organization_id": str(activity.organization_id),
+        "lead_id": str(activity.lead_id),
+        "user_id": (
+            str(activity.user_id) if activity.user_id else None
+        ),
+        "activity_type": activity.activity_type,
+        "description": activity.description,
+        "metadata": activity.activity_metadata,
+        "created_at": activity.created_at,
+    }
+
 
 def get_lead(
     db: Session,
@@ -160,7 +175,26 @@ def clean_optional_text(value: Optional[str]) -> Optional[str]:
 
     value = value.strip()
     return value or None
+def record_lead_activity(
+    db: Session,
+    organization_uuid: uuid.UUID,
+    lead_uuid: uuid.UUID,
+    current_user,
+    activity_type: str,
+    description: str,
+    activity_metadata: Optional[dict] = None,
+) -> None:
+    """Add an activity record for a lead operation."""
+    activity = LeadActivity(
+        organization_id=organization_uuid,
+        lead_id=lead_uuid,
+        user_id=getattr(current_user, "id", None),
+        activity_type=activity_type,
+        description=description,
+        activity_metadata=activity_metadata,
+    )
 
+    db.add(activity)
 
 @router.post("", status_code=status.HTTP_201_CREATED)
 def create_lead(
@@ -169,7 +203,7 @@ def create_lead(
     current_user=Depends(require_admin),
     db: Session = Depends(get_db),
 ):
-    """Create a lead for the current organization."""
+    """Create a lead and record its creation activity."""
     organization_uuid = validate_organization_id(
         organization_id, current_user
     )
@@ -210,8 +244,27 @@ def create_lead(
 
     try:
         db.add(lead)
+        db.flush()
+
+        record_lead_activity(
+            db=db,
+            organization_uuid=organization_uuid,
+            lead_uuid=lead.id,
+            current_user=current_user,
+            activity_type="created",
+            description=f"Lead '{lead.name}' was created",
+            activity_metadata={
+                "status": lead.status,
+                "assigned_to": (
+                    str(lead.assigned_to)
+                    if lead.assigned_to else None
+                ),
+            },
+        )
+
         db.commit()
         db.refresh(lead)
+
     except Exception:
         db.rollback()
         raise HTTPException(
@@ -317,6 +370,61 @@ def retrieve_lead(
 
     return {"lead": serialize_lead(lead)}
 
+@router.get("/{lead_id}/activities")
+def list_lead_activities(
+    organization_id: str,
+    lead_id: str,
+    page: int = Query(default=1, ge=1),
+    limit: int = Query(default=20, ge=1, le=100),
+    current_user=Depends(require_admin),
+    db: Session = Depends(get_db),
+):
+    """List a lead's activity history with pagination."""
+    organization_uuid = validate_organization_id(
+        organization_id, current_user
+    )
+    lead_uuid = validate_lead_id(lead_id)
+
+    # Ensure the lead belongs to this organization.
+    get_lead(db, organization_uuid, lead_uuid)
+
+    filters = [
+        LeadActivity.organization_id == organization_uuid,
+        LeadActivity.lead_id == lead_uuid,
+    ]
+
+    count_statement = (
+        select(func.count())
+        .select_from(LeadActivity)
+        .where(*filters)
+    )
+
+    total = db.execute(count_statement).scalar_one()
+
+    statement = (
+        select(LeadActivity)
+        .where(*filters)
+        .order_by(
+            LeadActivity.created_at.desc(),
+            LeadActivity.id.desc(),
+        )
+        .offset((page - 1) * limit)
+        .limit(limit)
+    )
+
+    activities = db.execute(statement).scalars().all()
+
+    return {
+        "total": total,
+        "page": page,
+        "limit": limit,
+        "total_pages": (total + limit - 1) // limit,
+        "activities": [
+            serialize_lead_activity(activity)
+            for activity in activities
+        ],
+    }
+
 
 @router.patch("/{lead_id}")
 def update_lead(
@@ -326,7 +434,7 @@ def update_lead(
     current_user=Depends(require_admin),
     db: Session = Depends(get_db),
 ):
-    """Update lead information, including assignment."""
+    """Update a lead and record its activity history."""
     organization_uuid = validate_organization_id(
         organization_id, current_user
     )
@@ -368,12 +476,92 @@ def update_lead(
         if field in updates:
             updates[field] = clean_optional_text(updates[field])
 
+    old_status = lead.status
+    old_assigned_to = lead.assigned_to
+
+    original_values = {
+        field: getattr(lead, field)
+        for field in updates
+    }
+
+    changed_fields = {
+        field: value
+        for field, value in updates.items()
+        if original_values[field] != value
+    }
+
     try:
-        for field, value in updates.items():
+        for field, value in changed_fields.items():
             setattr(lead, field, value)
+
+        if "status" in changed_fields:
+            record_lead_activity(
+                db=db,
+                organization_uuid=organization_uuid,
+                lead_uuid=lead_uuid,
+                current_user=current_user,
+                activity_type="status_changed",
+                description=(
+                    f"Lead status changed from '{old_status}' "
+                    f"to '{lead.status}'"
+                ),
+                activity_metadata={
+                    "old_status": old_status,
+                    "new_status": lead.status,
+                },
+            )
+
+        if "assigned_to" in changed_fields:
+            new_assigned_to = lead.assigned_to
+
+            if new_assigned_to is None:
+                activity_type = "unassigned"
+                description = f"Lead '{lead.name}' was unassigned"
+            else:
+                activity_type = "assigned"
+                description = f"Lead '{lead.name}' was assigned"
+
+            record_lead_activity(
+                db=db,
+                organization_uuid=organization_uuid,
+                lead_uuid=lead_uuid,
+                current_user=current_user,
+                activity_type=activity_type,
+                description=description,
+                activity_metadata={
+                    "old_assigned_to": (
+                        str(old_assigned_to)
+                        if old_assigned_to else None
+                    ),
+                    "new_assigned_to": (
+                        str(new_assigned_to)
+                        if new_assigned_to else None
+                    ),
+                },
+            )
+
+        other_changes = {
+            field: value
+            for field, value in changed_fields.items()
+            if field not in ("status", "assigned_to")
+        }
+
+        if other_changes:
+            record_lead_activity(
+                db=db,
+                organization_uuid=organization_uuid,
+                lead_uuid=lead_uuid,
+                current_user=current_user,
+                activity_type="updated",
+                description=f"Lead '{lead.name}' was updated",
+                activity_metadata={
+                    "updated_fields": list(other_changes.keys()),
+                },
+            )
 
         db.commit()
         db.refresh(lead)
+
     except Exception:
         db.rollback()
         raise HTTPException(
@@ -391,7 +579,7 @@ def delete_lead(
     current_user=Depends(require_admin),
     db: Session = Depends(get_db),
 ):
-    """Delete a lead."""
+    """Delete a lead while preserving its activity history."""
     organization_uuid = validate_organization_id(
         organization_id, current_user
     )
@@ -400,8 +588,26 @@ def delete_lead(
     lead = get_lead(db, organization_uuid, lead_uuid)
 
     try:
+        record_lead_activity(
+            db=db,
+            organization_uuid=organization_uuid,
+            lead_uuid=lead_uuid,
+            current_user=current_user,
+            activity_type="deleted",
+            description=f"Lead '{lead.name}' was deleted",
+            activity_metadata={
+                "name": lead.name,
+                "status": lead.status,
+                "assigned_to": (
+                    str(lead.assigned_to)
+                    if lead.assigned_to else None
+                ),
+            },
+        )
+
         db.delete(lead)
         db.commit()
+
     except Exception:
         db.rollback()
         raise HTTPException(
