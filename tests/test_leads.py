@@ -123,6 +123,84 @@ def test_create_lead_successfully():
     finally:
         teardown()
 
+def test_create_lead_with_valid_assigned_user():
+    mock_db = MagicMock()
+    assigned_user_id = UUID("04d10d2d-c299-4799-96ef-3f0026f4a3fa")
+
+    mock_db.execute.return_value.scalar_one_or_none.return_value = (
+        SimpleNamespace(
+            id=assigned_user_id,
+            organization_id=UUID(ORG_ID),
+        )
+    )
+
+    def assign_lead_id(instance):
+        instance.id = UUID(LEAD_ID)
+        instance.created_at = NOW
+        instance.updated_at = NOW
+
+    mock_db.add.side_effect = assign_lead_id
+    setup_admin(mock_db)
+
+    try:
+        response = client.post(
+            base_url(),
+            json={
+                "name": "Assigned Lead",
+                "assigned_to": str(assigned_user_id),
+            },
+        )
+
+        assert response.status_code == 201
+        assert response.json()["lead"]["assigned_to"] == str(assigned_user_id)
+        mock_db.commit.assert_called_once()
+    finally:
+        teardown()
+
+
+def test_create_lead_rejects_invalid_assigned_user_id():
+    mock_db = MagicMock()
+    setup_admin(mock_db)
+
+    try:
+        response = client.post(
+            base_url(),
+            json={
+                "name": "Assigned Lead",
+                "assigned_to": "not-a-uuid",
+            },
+        )
+
+        assert response.status_code == 400
+        assert response.json()["detail"] == "Invalid assigned user ID"
+        mock_db.add.assert_not_called()
+        mock_db.commit.assert_not_called()
+    finally:
+        teardown()
+
+
+def test_create_lead_rejects_user_from_another_organization():
+    mock_db = MagicMock()
+    mock_db.execute.return_value.scalar_one_or_none.return_value = None
+    setup_admin(mock_db)
+
+    try:
+        response = client.post(
+            base_url(),
+            json={
+                "name": "Assigned Lead",
+                "assigned_to": "04d10d2d-c299-4799-96ef-3f0026f4a3fa",
+            },
+        )
+
+        assert response.status_code == 404
+        assert response.json()["detail"] == (
+            "Assigned user not found in this organization"
+        )
+        mock_db.add.assert_not_called()
+        mock_db.commit.assert_not_called()
+    finally:
+        teardown()
 
 def test_create_lead_rejects_invalid_organization_id():
     setup_admin()
@@ -245,7 +323,45 @@ def test_list_leads_with_search_and_status():
         assert mock_db.execute.call_count == 2
     finally:
         teardown()
+def test_list_leads_filters_by_assigned_user():
+    mock_db = MagicMock()
+    assigned_user_id = UUID("04d10d2d-c299-4799-96ef-3f0026f4a3fa")
 
+    user_result = MagicMock()
+    user_result.scalar_one_or_none.return_value = SimpleNamespace(
+        id=assigned_user_id,
+        organization_id=UUID(ORG_ID),
+    )
+
+    count_result = MagicMock()
+    count_result.scalar_one.return_value = 1
+
+    leads_result = MagicMock()
+    leads_result.scalars.return_value.all.return_value = [
+        make_lead(assigned_to=assigned_user_id)
+    ]
+
+    mock_db.execute.side_effect = [
+        user_result,
+        count_result,
+        leads_result,
+    ]
+    setup_admin(mock_db)
+
+    try:
+        response = client.get(
+            base_url(),
+            params={"assigned_to": str(assigned_user_id)},
+        )
+
+        assert response.status_code == 200
+        data = response.json()
+
+        assert data["total"] == 1
+        assert data["leads"][0]["assigned_to"] == str(assigned_user_id)
+        assert mock_db.execute.call_count == 3
+    finally:
+        teardown()
 
 def test_list_leads_rejects_invalid_status():
     mock_db = MagicMock()
@@ -349,7 +465,58 @@ def test_update_lead_successfully():
         mock_db.refresh.assert_called_once_with(lead)
     finally:
         teardown()
+def test_update_lead_reassigns_to_another_user():
+    lead = make_lead()
+    assigned_user_id = UUID("04d10d2d-c299-4799-96ef-3f0026f4a3fa")
 
+    mock_db = MagicMock()
+
+    lead_result = MagicMock()
+    lead_result.scalar_one_or_none.return_value = lead
+
+    user_result = MagicMock()
+    user_result.scalar_one_or_none.return_value = SimpleNamespace(
+        id=assigned_user_id,
+        organization_id=UUID(ORG_ID),
+    )
+
+    mock_db.execute.side_effect = [lead_result, user_result]
+    setup_admin(mock_db)
+
+    try:
+        response = client.patch(
+            f"{base_url()}/{LEAD_ID}",
+            json={"assigned_to": str(assigned_user_id)},
+        )
+
+        assert response.status_code == 200
+        assert response.json()["lead"]["assigned_to"] == str(assigned_user_id)
+        assert lead.assigned_to == assigned_user_id
+        mock_db.commit.assert_called_once()
+    finally:
+        teardown()
+
+
+def test_update_lead_clears_assignment():
+    assigned_user_id = UUID("04d10d2d-c299-4799-96ef-3f0026f4a3fa")
+    lead = make_lead(assigned_to=assigned_user_id)
+
+    mock_db = MagicMock()
+    mock_db.execute.return_value.scalar_one_or_none.return_value = lead
+    setup_admin(mock_db)
+
+    try:
+        response = client.patch(
+            f"{base_url()}/{LEAD_ID}",
+            json={"assigned_to": None},
+        )
+
+        assert response.status_code == 200
+        assert response.json()["lead"]["assigned_to"] is None
+        assert lead.assigned_to is None
+        mock_db.commit.assert_called_once()
+    finally:
+        teardown()
 
 def test_update_lead_rejects_empty_name():
     lead = make_lead()
