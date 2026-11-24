@@ -60,6 +60,14 @@ def make_lead(
         status=lead_status,
         source=source,
         notes=notes,
+        score=40,
+        score_category="warm",
+        score_reasons=[
+            "Email available (+15)",
+            "Phone available (+15)",
+            "Company available (+10)",
+        ],
+        score_calculated_at=NOW,
         created_at=NOW,
         updated_at=NOW,
     )

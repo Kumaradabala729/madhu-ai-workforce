@@ -11,7 +11,9 @@ from app.db.session import get_db
 from app.models.lead import Lead
 from app.models.user import User
 from app.schemas.lead import LeadCreateRequest, LeadUpdateRequest
+from datetime import datetime, timezone
 
+from app.services.lead_scoring import calculate_lead_score
 
 router = APIRouter(
     prefix="/api/organizations/{organization_id}/leads",
@@ -126,6 +128,10 @@ def serialize_lead(lead: Lead) -> dict:
         "status": lead.status,
         "source": lead.source,
         "notes": lead.notes,
+        "score": lead.score,
+        "score_category": lead.score_category,
+        "score_reasons": lead.score_reasons,
+        "score_calculated_at": lead.score_calculated_at,
         "created_at": lead.created_at,
         "updated_at": lead.updated_at,
     }
@@ -175,6 +181,19 @@ def clean_optional_text(value: Optional[str]) -> Optional[str]:
 
     value = value.strip()
     return value or None
+def refresh_lead_score(lead: Lead) -> None:
+    """Recalculate and store a lead's score."""
+    result = calculate_lead_score(
+        email=lead.email,
+        phone=lead.phone,
+        company=lead.company,
+        status=lead.status,
+    )
+
+    lead.score = result["score"]
+    lead.score_category = result["category"]
+    lead.score_reasons = result["reasons"]
+    lead.score_calculated_at = datetime.now(timezone.utc)
 def record_lead_activity(
     db: Session,
     organization_uuid: uuid.UUID,
@@ -241,7 +260,7 @@ def create_lead(
         source=source,
         notes=clean_optional_text(request.notes),
     )
-
+    refresh_lead_score(lead)
     try:
         db.add(lead)
         db.flush()
@@ -493,6 +512,16 @@ def update_lead(
     try:
         for field, value in changed_fields.items():
             setattr(lead, field, value)
+
+        scoring_fields = {
+            "email",
+            "phone",
+            "company",
+            "status",
+        }
+
+        if scoring_fields.intersection(changed_fields):
+            refresh_lead_score(lead)
 
         if "status" in changed_fields:
             record_lead_activity(

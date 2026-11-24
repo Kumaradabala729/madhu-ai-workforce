@@ -47,6 +47,10 @@ class LeadResponse(BaseModel):
     status: str
     source: str
     notes: Optional[str]
+    score: int
+    score_category: str
+    score_reasons: list[str]
+    score_calculated_at: datetime
     created_at: datetime
     updated_at: datetime
 
