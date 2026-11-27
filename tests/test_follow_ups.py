@@ -1,7 +1,106 @@
 
+from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
+from unittest.mock import MagicMock
+from uuid import UUID
+
+import pytest
+from fastapi.testclient import TestClient
 from sqlalchemy import DateTime
 
+from app.core.security import require_admin
+from app.db.session import get_db
+from app.main import app
 from app.models.follow_up import FollowUp
+
+
+client = TestClient(app)
+
+ORG_ID = "efdfb6e6-0184-4ff6-9bbb-6a99a57b1fc8"
+OTHER_ORG_ID = "9b84ee15-28a4-4ed3-9719-09af9038f451"
+ADMIN_ID = "f00ccf60-0f09-47ba-ae67-2c7eb2b0d245"
+LEAD_ID = "22222222-2222-4222-8222-222222222222"
+FOLLOW_UP_ID = "33333333-3333-4333-8333-333333333333"
+ASSIGNED_USER_ID = "04d10d2d-c299-4799-96ef-3f0026f4a3fa"
+
+NOW = datetime.now(timezone.utc)
+DUE_AT = NOW + timedelta(days=1)
+
+
+def override_admin():
+    return SimpleNamespace(
+        id=UUID(ADMIN_ID),
+        organization_id=UUID(ORG_ID),
+        role="admin",
+    )
+
+
+def setup_admin(mock_db=None):
+    app.dependency_overrides[require_admin] = override_admin
+
+    if mock_db is not None:
+        app.dependency_overrides[get_db] = lambda: mock_db
+
+
+def teardown():
+    app.dependency_overrides.clear()
+
+
+def base_url():
+    return f"/api/organizations/{ORG_ID}/follow-ups"
+
+
+def make_lead(
+    lead_id=LEAD_ID,
+    organization_id=ORG_ID,
+):
+    return SimpleNamespace(
+        id=UUID(lead_id),
+        organization_id=UUID(organization_id),
+    )
+
+
+def make_follow_up(
+    follow_up_id=FOLLOW_UP_ID,
+    organization_id=ORG_ID,
+    lead_id=LEAD_ID,
+    assigned_to=None,
+    title="Call customer",
+    description="Discuss requirements",
+    follow_up_type="call",
+    follow_up_status="pending",
+    due_at=DUE_AT,
+    completed_at=None,
+):
+    return SimpleNamespace(
+        id=UUID(follow_up_id),
+        organization_id=UUID(organization_id),
+        lead_id=UUID(lead_id),
+        assigned_to=(
+            UUID(assigned_to) if assigned_to else None
+        ),
+        title=title,
+        description=description,
+        follow_up_type=follow_up_type,
+        status=follow_up_status,
+        due_at=due_at,
+        completed_at=completed_at,
+        created_at=NOW,
+        updated_at=NOW,
+    )
+
+
+def assign_follow_up_fields(instance):
+    if isinstance(instance, FollowUp):
+        instance.id = UUID(FOLLOW_UP_ID)
+        instance.organization_id = UUID(ORG_ID)
+        instance.created_at = NOW
+        instance.updated_at = NOW
+
+
+# --------------------------------------------------
+# FOLLOW-UP MODEL TESTS
+# --------------------------------------------------
 
 
 def test_follow_up_table_name():
@@ -111,3 +210,720 @@ def test_follow_up_indexes():
     assert "ix_follow_ups_assigned_to" in index_names
     assert "ix_follow_ups_lead_id" in index_names
     assert "ix_follow_ups_organization_id" in index_names
+
+
+# --------------------------------------------------
+# CREATE FOLLOW-UP TESTS
+# --------------------------------------------------
+
+
+def test_create_follow_up_successfully():
+    mock_db = MagicMock()
+    lead = make_lead()
+
+    mock_db.execute.return_value.scalar_one_or_none.return_value = lead
+    mock_db.add.side_effect = assign_follow_up_fields
+
+    setup_admin(mock_db)
+
+    try:
+        response = client.post(
+            base_url(),
+            json={
+                "lead_id": LEAD_ID,
+                "title": "Call customer",
+                "description": "Discuss requirements",
+                "follow_up_type": "call",
+                "due_at": DUE_AT.isoformat(),
+            },
+        )
+
+        assert response.status_code == 201
+
+        data = response.json()["follow_up"]
+
+        assert data["title"] == "Call customer"
+        assert data["description"] == "Discuss requirements"
+        assert data["follow_up_type"] == "call"
+        assert data["status"] == "pending"
+        assert data["lead_id"] == LEAD_ID
+
+        mock_db.add.assert_called_once()
+        mock_db.commit.assert_called_once()
+        mock_db.refresh.assert_called_once()
+
+    finally:
+        teardown()
+
+
+def test_create_follow_up_rejects_invalid_organization():
+    mock_db = MagicMock()
+    setup_admin(mock_db)
+
+    try:
+        response = client.post(
+            f"/api/organizations/{OTHER_ORG_ID}/follow-ups",
+            json={
+                "lead_id": LEAD_ID,
+                "title": "Call customer",
+                "due_at": DUE_AT.isoformat(),
+            },
+        )
+
+        assert response.status_code == 403
+        mock_db.add.assert_not_called()
+
+    finally:
+        teardown()
+
+
+def test_create_follow_up_rejects_invalid_lead_id():
+    mock_db = MagicMock()
+    setup_admin(mock_db)
+
+    try:
+        response = client.post(
+            base_url(),
+            json={
+                "lead_id": "invalid-id",
+                "title": "Call customer",
+                "due_at": DUE_AT.isoformat(),
+            },
+        )
+
+        assert response.status_code == 400
+        assert response.json()["detail"] == "Invalid lead ID"
+
+    finally:
+        teardown()
+
+
+def test_create_follow_up_rejects_missing_lead():
+    mock_db = MagicMock()
+    mock_db.execute.return_value.scalar_one_or_none.return_value = None
+
+    setup_admin(mock_db)
+
+    try:
+        response = client.post(
+            base_url(),
+            json={
+                "lead_id": LEAD_ID,
+                "title": "Call customer",
+                "due_at": DUE_AT.isoformat(),
+            },
+        )
+
+        assert response.status_code == 404
+        assert response.json()["detail"] == "Lead not found"
+
+    finally:
+        teardown()
+
+
+def test_create_follow_up_rejects_empty_title():
+    mock_db = MagicMock()
+    mock_db.execute.return_value.scalar_one_or_none.return_value = make_lead()
+
+    setup_admin(mock_db)
+
+    try:
+        response = client.post(
+            base_url(),
+            json={
+                "lead_id": LEAD_ID,
+                "title": "   ",
+                "due_at": DUE_AT.isoformat(),
+            },
+        )
+
+        assert response.status_code == 422
+        assert response.json()["detail"] == "Title cannot be empty"
+
+    finally:
+        teardown()
+
+
+def test_create_follow_up_rejects_invalid_type():
+    mock_db = MagicMock()
+    setup_admin(mock_db)
+
+    try:
+        response = client.post(
+            base_url(),
+            json={
+                "lead_id": LEAD_ID,
+                "title": "Call customer",
+                "follow_up_type": "invalid",
+                "due_at": DUE_AT.isoformat(),
+            },
+        )
+
+        assert response.status_code == 422
+
+    finally:
+        teardown()
+
+
+def test_create_follow_up_rejects_timezone_naive_due_date():
+    mock_db = MagicMock()
+    mock_db.execute.return_value.scalar_one_or_none.return_value = make_lead()
+
+    setup_admin(mock_db)
+
+    try:
+        response = client.post(
+            base_url(),
+            json={
+                "lead_id": LEAD_ID,
+                "title": "Call customer",
+                "due_at": "2026-12-01T10:00:00",
+            },
+        )
+
+        assert response.status_code == 422
+        assert "timezone" in response.json()["detail"].lower()
+
+    finally:
+        teardown()
+
+
+def test_create_follow_up_with_assigned_user():
+    mock_db = MagicMock()
+
+    mock_db.execute.side_effect = [
+        MagicMock(
+            **{
+                "scalar_one_or_none.return_value": make_lead()
+            }
+        ),
+        MagicMock(
+            **{
+                "scalar_one_or_none.return_value": SimpleNamespace(
+                    id=UUID(ASSIGNED_USER_ID),
+                    organization_id=UUID(ORG_ID),
+                )
+            }
+        ),
+    ]
+
+    mock_db.add.side_effect = assign_follow_up_fields
+
+    setup_admin(mock_db)
+
+    try:
+        response = client.post(
+            base_url(),
+            json={
+                "lead_id": LEAD_ID,
+                "assigned_to": ASSIGNED_USER_ID,
+                "title": "Call customer",
+                "due_at": DUE_AT.isoformat(),
+            },
+        )
+
+        assert response.status_code == 201
+        assert response.json()["follow_up"]["assigned_to"] == ASSIGNED_USER_ID
+
+    finally:
+        teardown()
+
+
+def test_create_follow_up_rejects_assigned_user_from_another_organization():
+    mock_db = MagicMock()
+
+    mock_db.execute.side_effect = [
+        MagicMock(
+            **{
+                "scalar_one_or_none.return_value": make_lead()
+            }
+        ),
+        MagicMock(
+            **{
+                "scalar_one_or_none.return_value": None
+            }
+        ),
+    ]
+
+    setup_admin(mock_db)
+
+    try:
+        response = client.post(
+            base_url(),
+            json={
+                "lead_id": LEAD_ID,
+                "assigned_to": ASSIGNED_USER_ID,
+                "title": "Call customer",
+                "due_at": DUE_AT.isoformat(),
+            },
+        )
+
+        assert response.status_code == 404
+        assert "Assigned user not found" in response.json()["detail"]
+
+    finally:
+        teardown()
+
+
+# --------------------------------------------------
+# LIST FOLLOW-UP TESTS
+# --------------------------------------------------
+
+
+def test_list_follow_ups_successfully():
+    mock_db = MagicMock()
+    follow_up = make_follow_up()
+
+    count_result = MagicMock()
+    count_result.scalar_one.return_value = 1
+
+    list_result = MagicMock()
+    list_result.scalars.return_value.all.return_value = [follow_up]
+
+    mock_db.execute.side_effect = [
+        count_result,
+        list_result,
+    ]
+
+    setup_admin(mock_db)
+
+    try:
+        response = client.get(base_url())
+
+        assert response.status_code == 200
+
+        data = response.json()
+
+        assert data["total"] == 1
+        assert data["page"] == 1
+        assert data["limit"] == 20
+        assert len(data["follow_ups"]) == 1
+        assert data["follow_ups"][0]["title"] == "Call customer"
+
+    finally:
+        teardown()
+
+
+def test_list_follow_ups_with_pagination():
+    mock_db = MagicMock()
+
+    count_result = MagicMock()
+    count_result.scalar_one.return_value = 45
+
+    list_result = MagicMock()
+    list_result.scalars.return_value.all.return_value = []
+
+    mock_db.execute.side_effect = [
+        count_result,
+        list_result,
+    ]
+
+    setup_admin(mock_db)
+
+    try:
+        response = client.get(
+            base_url(),
+            params={"page": 2, "limit": 10},
+        )
+
+        assert response.status_code == 200
+
+        data = response.json()
+
+        assert data["total"] == 45
+        assert data["page"] == 2
+        assert data["limit"] == 10
+        assert data["total_pages"] == 5
+
+    finally:
+        teardown()
+
+
+def test_list_follow_ups_rejects_invalid_status():
+    mock_db = MagicMock()
+    setup_admin(mock_db)
+
+    try:
+        response = client.get(
+            base_url(),
+            params={"status": "invalid"},
+        )
+
+        assert response.status_code == 422
+        assert response.json()["detail"] == "Invalid follow-up status"
+
+    finally:
+        teardown()
+
+
+def test_list_follow_ups_rejects_invalid_page():
+    mock_db = MagicMock()
+    setup_admin(mock_db)
+
+    try:
+        response = client.get(
+            base_url(),
+            params={"page": 0},
+        )
+
+        assert response.status_code == 422
+
+    finally:
+        teardown()
+
+
+def test_list_follow_ups_rejects_limit_above_100():
+    mock_db = MagicMock()
+    setup_admin(mock_db)
+
+    try:
+        response = client.get(
+            base_url(),
+            params={"limit": 101},
+        )
+
+        assert response.status_code == 422
+
+    finally:
+        teardown()
+
+
+def test_list_overdue_follow_ups():
+    mock_db = MagicMock()
+
+    overdue_follow_up = make_follow_up(
+        due_at=NOW - timedelta(days=1),
+    )
+
+    count_result = MagicMock()
+    count_result.scalar_one.return_value = 1
+
+    list_result = MagicMock()
+    list_result.scalars.return_value.all.return_value = [
+        overdue_follow_up
+    ]
+
+    mock_db.execute.side_effect = [
+        count_result,
+        list_result,
+    ]
+
+    setup_admin(mock_db)
+
+    try:
+        response = client.get(
+            base_url(),
+            params={"overdue": True},
+        )
+
+        assert response.status_code == 200
+        assert response.json()["total"] == 1
+        assert response.json()["follow_ups"][0]["status"] == "pending"
+
+    finally:
+        teardown()
+
+
+# --------------------------------------------------
+# RETRIEVE FOLLOW-UP TESTS
+# --------------------------------------------------
+
+
+def test_retrieve_follow_up_successfully():
+    mock_db = MagicMock()
+    follow_up = make_follow_up()
+
+    mock_db.execute.return_value.scalar_one_or_none.return_value = follow_up
+
+    setup_admin(mock_db)
+
+    try:
+        response = client.get(
+            f"{base_url()}/{FOLLOW_UP_ID}"
+        )
+
+        assert response.status_code == 200
+        assert response.json()["follow_up"]["id"] == FOLLOW_UP_ID
+
+    finally:
+        teardown()
+
+
+def test_retrieve_follow_up_rejects_invalid_id():
+    mock_db = MagicMock()
+    setup_admin(mock_db)
+
+    try:
+        response = client.get(
+            f"{base_url()}/invalid-id"
+        )
+
+        assert response.status_code == 400
+
+    finally:
+        teardown()
+
+
+def test_retrieve_follow_up_returns_404_when_not_found():
+    mock_db = MagicMock()
+    mock_db.execute.return_value.scalar_one_or_none.return_value = None
+
+    setup_admin(mock_db)
+
+    try:
+        response = client.get(
+            f"{base_url()}/{FOLLOW_UP_ID}"
+        )
+
+        assert response.status_code == 404
+
+    finally:
+        teardown()
+
+
+# --------------------------------------------------
+# UPDATE FOLLOW-UP TESTS
+# --------------------------------------------------
+
+
+def test_update_follow_up_successfully():
+    mock_db = MagicMock()
+    follow_up = make_follow_up()
+
+    mock_db.execute.return_value.scalar_one_or_none.return_value = follow_up
+
+    setup_admin(mock_db)
+
+    try:
+        response = client.patch(
+            f"{base_url()}/{FOLLOW_UP_ID}",
+            json={
+                "title": "Updated customer call",
+                "description": "Discuss pricing",
+            },
+        )
+
+        assert response.status_code == 200
+
+        data = response.json()["follow_up"]
+
+        assert data["title"] == "Updated customer call"
+        assert data["description"] == "Discuss pricing"
+
+        mock_db.commit.assert_called_once()
+        mock_db.refresh.assert_called_once()
+
+    finally:
+        teardown()
+
+
+def test_update_follow_up_rejects_empty_title():
+    mock_db = MagicMock()
+    follow_up = make_follow_up()
+
+    mock_db.execute.return_value.scalar_one_or_none.return_value = follow_up
+
+    setup_admin(mock_db)
+
+    try:
+        response = client.patch(
+            f"{base_url()}/{FOLLOW_UP_ID}",
+            json={"title": "   "},
+        )
+
+        assert response.status_code == 422
+        assert response.json()["detail"] == "Title cannot be empty"
+
+    finally:
+        teardown()
+
+
+def test_update_follow_up_rejects_naive_due_date():
+    mock_db = MagicMock()
+    follow_up = make_follow_up()
+
+    mock_db.execute.return_value.scalar_one_or_none.return_value = follow_up
+
+    setup_admin(mock_db)
+
+    try:
+        response = client.patch(
+            f"{base_url()}/{FOLLOW_UP_ID}",
+            json={"due_at": "2026-12-01T10:00:00"},
+        )
+
+        assert response.status_code == 422
+
+    finally:
+        teardown()
+
+
+def test_update_follow_up_rejects_completed_follow_up():
+    mock_db = MagicMock()
+
+    follow_up = make_follow_up(
+        follow_up_status="completed",
+        completed_at=NOW,
+    )
+
+    mock_db.execute.return_value.scalar_one_or_none.return_value = follow_up
+
+    setup_admin(mock_db)
+
+    try:
+        response = client.patch(
+            f"{base_url()}/{FOLLOW_UP_ID}",
+            json={"title": "Updated title"},
+        )
+
+        assert response.status_code == 409
+        assert "Only pending" in response.json()["detail"]
+
+    finally:
+        teardown()
+
+
+# --------------------------------------------------
+# COMPLETE FOLLOW-UP TESTS
+# --------------------------------------------------
+
+
+def test_complete_follow_up_successfully():
+    mock_db = MagicMock()
+    follow_up = make_follow_up()
+
+    mock_db.execute.return_value.scalar_one_or_none.return_value = follow_up
+
+    setup_admin(mock_db)
+
+    try:
+        response = client.patch(
+            f"{base_url()}/{FOLLOW_UP_ID}/complete"
+        )
+
+        assert response.status_code == 200
+
+        data = response.json()["follow_up"]
+
+        assert data["status"] == "completed"
+        assert data["completed_at"] is not None
+
+        mock_db.commit.assert_called_once()
+        mock_db.refresh.assert_called_once()
+
+    finally:
+        teardown()
+
+
+def test_complete_follow_up_rejects_already_completed():
+    mock_db = MagicMock()
+
+    follow_up = make_follow_up(
+        follow_up_status="completed",
+        completed_at=NOW,
+    )
+
+    mock_db.execute.return_value.scalar_one_or_none.return_value = follow_up
+
+    setup_admin(mock_db)
+
+    try:
+        response = client.patch(
+            f"{base_url()}/{FOLLOW_UP_ID}/complete"
+        )
+
+        assert response.status_code == 409
+
+    finally:
+        teardown()
+
+
+# --------------------------------------------------
+# CANCEL FOLLOW-UP TESTS
+# --------------------------------------------------
+
+
+def test_cancel_follow_up_successfully():
+    mock_db = MagicMock()
+    follow_up = make_follow_up()
+
+    mock_db.execute.return_value.scalar_one_or_none.return_value = follow_up
+
+    setup_admin(mock_db)
+
+    try:
+        response = client.patch(
+            f"{base_url()}/{FOLLOW_UP_ID}/cancel"
+        )
+
+        assert response.status_code == 200
+
+        data = response.json()["follow_up"]
+
+        assert data["status"] == "cancelled"
+        assert data["completed_at"] is None
+
+        mock_db.commit.assert_called_once()
+        mock_db.refresh.assert_called_once()
+
+    finally:
+        teardown()
+
+
+def test_cancel_follow_up_rejects_already_cancelled():
+    mock_db = MagicMock()
+
+    follow_up = make_follow_up(
+        follow_up_status="cancelled",
+    )
+
+    mock_db.execute.return_value.scalar_one_or_none.return_value = follow_up
+
+    setup_admin(mock_db)
+
+    try:
+        response = client.patch(
+            f"{base_url()}/{FOLLOW_UP_ID}/cancel"
+        )
+
+        assert response.status_code == 409
+
+    finally:
+        teardown()
+
+
+# --------------------------------------------------
+# ORGANIZATION ISOLATION TESTS
+# --------------------------------------------------
+
+
+def test_follow_up_cannot_be_retrieved_from_another_organization():
+    mock_db = MagicMock()
+    setup_admin(mock_db)
+
+    try:
+        response = client.get(
+            f"/api/organizations/{OTHER_ORG_ID}/follow-ups/{FOLLOW_UP_ID}"
+        )
+
+        assert response.status_code == 403
+
+    finally:
+        teardown()
+
+
+def test_follow_up_not_found_in_another_organization_scope():
+    mock_db = MagicMock()
+    mock_db.execute.return_value.scalar_one_or_none.return_value = None
+
+    setup_admin(mock_db)
+
+    try:
+        response = client.get(
+            f"{base_url()}/{FOLLOW_UP_ID}"
+        )
+
+        assert response.status_code == 404
+
+    finally:
+        teardown()

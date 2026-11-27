@@ -1,0 +1,523 @@
+
+import uuid
+from datetime import datetime, timezone
+from typing import Optional
+
+from fastapi import APIRouter, Depends, HTTPException, Query, status
+from sqlalchemy import func, select
+from sqlalchemy.orm import Session
+
+from app.core.security import require_admin
+from app.db.session import get_db
+from app.models.follow_up import FollowUp
+from app.models.lead import Lead
+from app.models.user import User
+from app.schemas.follow_up import (
+    FollowUpCreateRequest,
+    FollowUpUpdateRequest,
+)
+
+
+router = APIRouter(
+    prefix="/api/organizations/{organization_id}/follow-ups",
+    tags=["Follow-ups"],
+)
+
+
+FOLLOW_UP_TYPES = {"call", "email", "meeting", "task"}
+FOLLOW_UP_STATUSES = {"pending", "completed", "cancelled"}
+
+
+def validate_organization_id(organization_id: str, current_user):
+    """Validate organization ID and enforce tenant isolation."""
+    try:
+        organization_uuid = uuid.UUID(organization_id)
+    except (ValueError, TypeError, AttributeError):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid organization ID",
+        )
+
+    if organization_uuid != current_user.organization_id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Access denied to this organization",
+        )
+
+    return organization_uuid
+
+
+def validate_follow_up_id(follow_up_id: str) -> uuid.UUID:
+    """Validate a follow-up UUID."""
+    try:
+        return uuid.UUID(follow_up_id)
+    except (ValueError, TypeError, AttributeError):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid follow-up ID",
+        )
+
+
+def validate_lead_id(lead_id: str) -> uuid.UUID:
+    """Validate a lead UUID."""
+    try:
+        return uuid.UUID(lead_id)
+    except (ValueError, TypeError, AttributeError):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid lead ID",
+        )
+
+
+def validate_assigned_user(
+    db: Session,
+    organization_uuid: uuid.UUID,
+    assigned_to: Optional[str],
+) -> Optional[uuid.UUID]:
+    """Validate that the assigned user belongs to the organization."""
+    if assigned_to is None:
+        return None
+
+    try:
+        user_uuid = uuid.UUID(assigned_to)
+    except (ValueError, TypeError, AttributeError):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid assigned user ID",
+        )
+
+    statement = select(User).where(
+        User.id == user_uuid,
+        User.organization_id == organization_uuid,
+    )
+
+    user = db.execute(statement).scalar_one_or_none()
+
+    if user is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Assigned user not found in this organization",
+        )
+
+    return user_uuid
+
+
+def get_lead(
+    db: Session,
+    organization_uuid: uuid.UUID,
+    lead_uuid: uuid.UUID,
+) -> Lead:
+    """Retrieve a lead belonging to the specified organization."""
+    statement = select(Lead).where(
+        Lead.id == lead_uuid,
+        Lead.organization_id == organization_uuid,
+    )
+
+    lead = db.execute(statement).scalar_one_or_none()
+
+    if lead is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Lead not found",
+        )
+
+    return lead
+
+
+def get_follow_up(
+    db: Session,
+    organization_uuid: uuid.UUID,
+    follow_up_uuid: uuid.UUID,
+) -> FollowUp:
+    """Retrieve a follow-up belonging to the specified organization."""
+    statement = select(FollowUp).where(
+        FollowUp.id == follow_up_uuid,
+        FollowUp.organization_id == organization_uuid,
+    )
+
+    follow_up = db.execute(statement).scalar_one_or_none()
+
+    if follow_up is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Follow-up not found",
+        )
+
+    return follow_up
+
+
+def validate_due_at(value: datetime) -> None:
+    """Require a timezone-aware due date."""
+    if value.tzinfo is None or value.utcoffset() is None:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="Due date must include timezone information",
+        )
+
+
+def serialize_follow_up(follow_up: FollowUp) -> dict:
+    """Serialize a follow-up for API responses."""
+    return {
+        "id": str(follow_up.id),
+        "organization_id": str(follow_up.organization_id),
+        "lead_id": str(follow_up.lead_id),
+        "assigned_to": (
+            str(follow_up.assigned_to)
+            if follow_up.assigned_to else None
+        ),
+        "title": follow_up.title,
+        "description": follow_up.description,
+        "follow_up_type": follow_up.follow_up_type,
+        "status": follow_up.status,
+        "due_at": follow_up.due_at,
+        "completed_at": follow_up.completed_at,
+        "created_at": follow_up.created_at,
+        "updated_at": follow_up.updated_at,
+    }
+
+
+def ensure_pending(follow_up: FollowUp) -> None:
+    """Prevent changes to completed or cancelled follow-ups."""
+    if follow_up.status != "pending":
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Only pending follow-ups can be modified",
+        )
+
+
+@router.post("", status_code=status.HTTP_201_CREATED)
+def create_follow_up(
+    organization_id: str,
+    request: FollowUpCreateRequest,
+    current_user=Depends(require_admin),
+    db: Session = Depends(get_db),
+):
+    """Create a follow-up for an organization lead."""
+    organization_uuid = validate_organization_id(
+        organization_id,
+        current_user,
+    )
+
+    lead_uuid = validate_lead_id(request.lead_id)
+
+    get_lead(db, organization_uuid, lead_uuid)
+
+    validate_due_at(request.due_at)
+
+    assigned_to = validate_assigned_user(
+        db,
+        organization_uuid,
+        request.assigned_to,
+    )
+
+    title = request.title.strip()
+
+    if not title:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="Title cannot be empty",
+        )
+
+    follow_up = FollowUp(
+        organization_id=organization_uuid,
+        lead_id=lead_uuid,
+        assigned_to=assigned_to,
+        title=title,
+        description=request.description.strip() or None
+        if request.description else None,
+        follow_up_type=request.follow_up_type,
+        status="pending",
+        due_at=request.due_at,
+    )
+
+    try:
+        db.add(follow_up)
+        db.commit()
+        db.refresh(follow_up)
+
+    except Exception:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Failed to create follow-up",
+        )
+
+    return {"follow_up": serialize_follow_up(follow_up)}
+
+
+@router.get("")
+def list_follow_ups(
+    organization_id: str,
+    page: int = Query(default=1, ge=1),
+    limit: int = Query(default=20, ge=1, le=100),
+    follow_up_status: Optional[str] = Query(
+        default=None,
+        alias="status",
+    ),
+    lead_id: Optional[str] = Query(default=None),
+    assigned_to: Optional[str] = Query(default=None),
+    overdue: bool = Query(default=False),
+    current_user=Depends(require_admin),
+    db: Session = Depends(get_db),
+):
+    """List organization follow-ups with pagination and filters."""
+    organization_uuid = validate_organization_id(
+        organization_id,
+        current_user,
+    )
+
+    filters = [
+        FollowUp.organization_id == organization_uuid,
+    ]
+
+    if follow_up_status is not None:
+        follow_up_status = follow_up_status.strip()
+
+        if follow_up_status not in FOLLOW_UP_STATUSES:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail="Invalid follow-up status",
+            )
+
+        filters.append(FollowUp.status == follow_up_status)
+
+    if lead_id is not None:
+        lead_uuid = validate_lead_id(lead_id)
+        get_lead(db, organization_uuid, lead_uuid)
+        filters.append(FollowUp.lead_id == lead_uuid)
+
+    if assigned_to is not None:
+        assigned_user_uuid = validate_assigned_user(
+            db,
+            organization_uuid,
+            assigned_to,
+        )
+        filters.append(
+            FollowUp.assigned_to == assigned_user_uuid
+        )
+
+    if overdue:
+        filters.append(FollowUp.status == "pending")
+        filters.append(
+            FollowUp.due_at < datetime.now(timezone.utc)
+        )
+
+    count_statement = (
+        select(func.count())
+        .select_from(FollowUp)
+        .where(*filters)
+    )
+
+    total = db.execute(count_statement).scalar_one()
+
+    statement = (
+        select(FollowUp)
+        .where(*filters)
+        .order_by(
+            FollowUp.due_at.asc(),
+            FollowUp.id.asc(),
+        )
+        .offset((page - 1) * limit)
+        .limit(limit)
+    )
+
+    follow_ups = db.execute(statement).scalars().all()
+
+    return {
+        "total": total,
+        "page": page,
+        "limit": limit,
+        "total_pages": (total + limit - 1) // limit,
+        "follow_ups": [
+            serialize_follow_up(follow_up)
+            for follow_up in follow_ups
+        ],
+    }
+
+
+@router.get("/{follow_up_id}")
+def retrieve_follow_up(
+    organization_id: str,
+    follow_up_id: str,
+    current_user=Depends(require_admin),
+    db: Session = Depends(get_db),
+):
+    """Retrieve one follow-up."""
+    organization_uuid = validate_organization_id(
+        organization_id,
+        current_user,
+    )
+
+    follow_up_uuid = validate_follow_up_id(follow_up_id)
+
+    follow_up = get_follow_up(
+        db,
+        organization_uuid,
+        follow_up_uuid,
+    )
+
+    return {"follow_up": serialize_follow_up(follow_up)}
+
+
+@router.patch("/{follow_up_id}")
+def update_follow_up(
+    organization_id: str,
+    follow_up_id: str,
+    request: FollowUpUpdateRequest,
+    current_user=Depends(require_admin),
+    db: Session = Depends(get_db),
+):
+    """Update a pending follow-up."""
+    organization_uuid = validate_organization_id(
+        organization_id,
+        current_user,
+    )
+
+    follow_up_uuid = validate_follow_up_id(follow_up_id)
+
+    follow_up = get_follow_up(
+        db,
+        organization_uuid,
+        follow_up_uuid,
+    )
+
+    ensure_pending(follow_up)
+
+    updates = request.model_dump(exclude_unset=True)
+
+    if not updates:
+        return {"follow_up": serialize_follow_up(follow_up)}
+
+    if "title" in updates:
+        if updates["title"] is None or not updates["title"].strip():
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail="Title cannot be empty",
+            )
+
+        updates["title"] = updates["title"].strip()
+
+    if "description" in updates:
+        updates["description"] = (
+            updates["description"].strip() or None
+            if updates["description"] else None
+        )
+
+    if "assigned_to" in updates:
+        updates["assigned_to"] = validate_assigned_user(
+            db,
+            organization_uuid,
+            updates["assigned_to"],
+        )
+
+    if "due_at" in updates:
+        if updates["due_at"] is None:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail="Due date cannot be empty",
+            )
+
+        validate_due_at(updates["due_at"])
+
+    if "follow_up_type" in updates:
+        if updates["follow_up_type"] is None:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail="Follow-up type cannot be empty",
+            )
+
+    try:
+        for field, value in updates.items():
+            setattr(follow_up, field, value)
+
+        db.commit()
+        db.refresh(follow_up)
+
+    except Exception:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Failed to update follow-up",
+        )
+
+    return {"follow_up": serialize_follow_up(follow_up)}
+
+
+@router.patch("/{follow_up_id}/complete")
+def complete_follow_up(
+    organization_id: str,
+    follow_up_id: str,
+    current_user=Depends(require_admin),
+    db: Session = Depends(get_db),
+):
+    """Mark a pending follow-up as completed."""
+    organization_uuid = validate_organization_id(
+        organization_id,
+        current_user,
+    )
+
+    follow_up_uuid = validate_follow_up_id(follow_up_id)
+
+    follow_up = get_follow_up(
+        db,
+        organization_uuid,
+        follow_up_uuid,
+    )
+
+    ensure_pending(follow_up)
+
+    try:
+        follow_up.status = "completed"
+        follow_up.completed_at = datetime.now(timezone.utc)
+
+        db.commit()
+        db.refresh(follow_up)
+
+    except Exception:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Failed to complete follow-up",
+        )
+
+    return {"follow_up": serialize_follow_up(follow_up)}
+
+
+@router.patch("/{follow_up_id}/cancel")
+def cancel_follow_up(
+    organization_id: str,
+    follow_up_id: str,
+    current_user=Depends(require_admin),
+    db: Session = Depends(get_db),
+):
+    """Cancel a pending follow-up."""
+    organization_uuid = validate_organization_id(
+        organization_id,
+        current_user,
+    )
+
+    follow_up_uuid = validate_follow_up_id(follow_up_id)
+
+    follow_up = get_follow_up(
+        db,
+        organization_uuid,
+        follow_up_uuid,
+    )
+
+    ensure_pending(follow_up)
+
+    try:
+        follow_up.status = "cancelled"
+        follow_up.completed_at = None
+
+        db.commit()
+        db.refresh(follow_up)
+
+    except Exception:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Failed to cancel follow-up",
+        )
+
+    return {"follow_up": serialize_follow_up(follow_up)}
