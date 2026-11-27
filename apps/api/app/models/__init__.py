@@ -7,6 +7,7 @@ from app.models.organization import Organization
 from app.models.user import User
 from app.models.lead import Lead
 from app.models.lead_activity import LeadActivity
+from app.models.follow_up import FollowUp
 __all__ = [
     "AIEmployee",
     "AIEmployeeExecution",
@@ -17,4 +18,5 @@ __all__ = [
     "OrganizationInvitation",
     "Lead",
     "LeadActivity",
+    "FollowUp",
 ]
