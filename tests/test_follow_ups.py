@@ -1070,3 +1070,103 @@ def test_follow_up_not_found_in_another_organization_scope():
 
     finally:
         teardown()
+
+# --------------------------------------------------
+# FOLLOW-UP DASHBOARD SUMMARY TESTS
+# --------------------------------------------------
+
+
+def test_follow_up_summary_returns_all_metrics():
+    mock_db = MagicMock()
+    mock_db.execute.return_value.one.return_value = SimpleNamespace(
+        total=20,
+        pending=8,
+        completed=7,
+        cancelled=5,
+        overdue=2,
+        due_today=3,
+        upcoming=3,
+    )
+
+    setup_admin(mock_db)
+
+    try:
+        response = client.get(f"{base_url()}/summary")
+
+        assert response.status_code == 200
+        assert response.json() == {
+            "organization_id": ORG_ID,
+            "summary": {
+                "total": 20,
+                "pending": 8,
+                "completed": 7,
+                "cancelled": 5,
+                "overdue": 2,
+                "due_today": 3,
+                "upcoming": 3,
+            },
+        }
+        mock_db.execute.assert_called_once()
+    finally:
+        teardown()
+
+
+def test_follow_up_summary_returns_zero_metrics_when_empty():
+    mock_db = MagicMock()
+    mock_db.execute.return_value.one.return_value = SimpleNamespace(
+        total=0,
+        pending=0,
+        completed=0,
+        cancelled=0,
+        overdue=0,
+        due_today=0,
+        upcoming=0,
+    )
+
+    setup_admin(mock_db)
+
+    try:
+        response = client.get(f"{base_url()}/summary")
+
+        assert response.status_code == 200
+        assert response.json()["summary"] == {
+            "total": 0,
+            "pending": 0,
+            "completed": 0,
+            "cancelled": 0,
+            "overdue": 0,
+            "due_today": 0,
+            "upcoming": 0,
+        }
+    finally:
+        teardown()
+
+
+def test_follow_up_summary_rejects_invalid_organization_id():
+    mock_db = MagicMock()
+    setup_admin(mock_db)
+
+    try:
+        response = client.get(
+            "/api/organizations/invalid/follow-ups/summary"
+        )
+
+        assert response.status_code == 400
+        mock_db.execute.assert_not_called()
+    finally:
+        teardown()
+
+
+def test_follow_up_summary_rejects_another_organization():
+    mock_db = MagicMock()
+    setup_admin(mock_db)
+
+    try:
+        response = client.get(
+            f"/api/organizations/{OTHER_ORG_ID}/follow-ups/summary"
+        )
+
+        assert response.status_code == 403
+        mock_db.execute.assert_not_called()
+    finally:
+        teardown()

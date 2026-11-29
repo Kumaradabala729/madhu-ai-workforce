@@ -1,10 +1,9 @@
-
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
-from sqlalchemy import func, select
+from sqlalchemy import case, func, select
 from sqlalchemy.orm import Session
 
 from app.core.security import require_admin
@@ -359,6 +358,93 @@ def list_follow_ups(
         ],
     }
 
+
+@router.get("/summary")
+def get_follow_up_summary(
+    organization_id: str,
+    current_user=Depends(require_admin),
+    db: Session = Depends(get_db),
+):
+    try:
+        organization_uuid = uuid.UUID(organization_id)
+    except (ValueError, TypeError, AttributeError):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid organization ID",
+        )
+
+    if organization_uuid != current_user.organization_id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Access denied to this organization",
+        )
+
+    now = datetime.now(timezone.utc)
+    today_start = now.replace(
+        hour=0,
+        minute=0,
+        second=0,
+        microsecond=0,
+    )
+    tomorrow_start = today_start + timedelta(days=1)
+
+    pending = FollowUp.status == "pending"
+
+    statement = select(
+        func.count(FollowUp.id).label("total"),
+        func.count(
+            case((pending, FollowUp.id))
+        ).label("pending"),
+        func.count(
+            case((FollowUp.status == "completed", FollowUp.id))
+        ).label("completed"),
+        func.count(
+            case((FollowUp.status == "cancelled", FollowUp.id))
+        ).label("cancelled"),
+        func.count(
+            case(
+                (
+                    pending & (FollowUp.due_at < now),
+                    FollowUp.id,
+                )
+            )
+        ).label("overdue"),
+        func.count(
+            case(
+                (
+                    pending
+                    & (FollowUp.due_at >= today_start)
+                    & (FollowUp.due_at < tomorrow_start),
+                    FollowUp.id,
+                )
+            )
+        ).label("due_today"),
+        func.count(
+            case(
+                (
+                    pending & (FollowUp.due_at >= tomorrow_start),
+                    FollowUp.id,
+                )
+            )
+        ).label("upcoming"),
+    ).where(
+        FollowUp.organization_id == organization_uuid
+    )
+
+    result = db.execute(statement).one()
+
+    return {
+        "organization_id": str(organization_uuid),
+        "summary": {
+            "total": result.total or 0,
+            "pending": result.pending or 0,
+            "completed": result.completed or 0,
+            "cancelled": result.cancelled or 0,
+            "overdue": result.overdue or 0,
+            "due_today": result.due_today or 0,
+            "upcoming": result.upcoming or 0,
+        },
+    }
 
 
 @router.get("/{follow_up_id}")
