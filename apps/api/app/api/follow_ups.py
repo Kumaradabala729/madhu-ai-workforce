@@ -245,6 +245,7 @@ def create_follow_up(
     return {"follow_up": serialize_follow_up(follow_up)}
 
 
+
 @router.get("")
 def list_follow_ups(
     organization_id: str,
@@ -257,6 +258,8 @@ def list_follow_ups(
     lead_id: Optional[str] = Query(default=None),
     assigned_to: Optional[str] = Query(default=None),
     overdue: bool = Query(default=False),
+    due_after: Optional[datetime] = Query(default=None),
+    due_before: Optional[datetime] = Query(default=None),
     current_user=Depends(require_admin),
     db: Session = Depends(get_db),
 ):
@@ -265,6 +268,22 @@ def list_follow_ups(
         organization_id,
         current_user,
     )
+
+    if due_after is not None:
+        validate_due_at(due_after)
+
+    if due_before is not None:
+        validate_due_at(due_before)
+
+    if (
+        due_after is not None
+        and due_before is not None
+        and due_after > due_before
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="due_after must be before or equal to due_before",
+        )
 
     filters = [
         FollowUp.organization_id == organization_uuid,
@@ -302,6 +321,12 @@ def list_follow_ups(
             FollowUp.due_at < datetime.now(timezone.utc)
         )
 
+    if due_after is not None:
+        filters.append(FollowUp.due_at >= due_after)
+
+    if due_before is not None:
+        filters.append(FollowUp.due_at <= due_before)
+
     count_statement = (
         select(func.count())
         .select_from(FollowUp)
@@ -333,6 +358,7 @@ def list_follow_ups(
             for follow_up in follow_ups
         ],
     }
+
 
 
 @router.get("/{follow_up_id}")

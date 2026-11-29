@@ -623,6 +623,149 @@ def test_list_overdue_follow_ups():
     finally:
         teardown()
 
+def test_list_follow_ups_with_due_after_filter():
+    mock_db = MagicMock()
+
+    count_result = MagicMock()
+    count_result.scalar_one.return_value = 1
+
+    list_result = MagicMock()
+    list_result.scalars.return_value.all.return_value = [
+        make_follow_up()
+    ]
+
+    mock_db.execute.side_effect = [count_result, list_result]
+    setup_admin(mock_db)
+
+    try:
+        response = client.get(
+            base_url(),
+            params={"due_after": NOW.isoformat()},
+        )
+
+        assert response.status_code == 200
+        assert response.json()["total"] == 1
+
+    finally:
+        teardown()
+
+
+def test_list_follow_ups_with_due_before_filter():
+    mock_db = MagicMock()
+
+    count_result = MagicMock()
+    count_result.scalar_one.return_value = 1
+
+    list_result = MagicMock()
+    list_result.scalars.return_value.all.return_value = [
+        make_follow_up()
+    ]
+
+    mock_db.execute.side_effect = [count_result, list_result]
+    setup_admin(mock_db)
+
+    try:
+        response = client.get(
+            base_url(),
+            params={"due_before": DUE_AT.isoformat()},
+        )
+
+        assert response.status_code == 200
+        assert response.json()["total"] == 1
+
+    finally:
+        teardown()
+
+
+def test_list_follow_ups_with_due_date_range():
+    mock_db = MagicMock()
+
+    count_result = MagicMock()
+    count_result.scalar_one.return_value = 1
+
+    list_result = MagicMock()
+    list_result.scalars.return_value.all.return_value = [
+        make_follow_up()
+    ]
+
+    mock_db.execute.side_effect = [count_result, list_result]
+    setup_admin(mock_db)
+
+    try:
+        response = client.get(
+            base_url(),
+            params={
+                "due_after": NOW.isoformat(),
+                "due_before": DUE_AT.isoformat(),
+            },
+        )
+
+        assert response.status_code == 200
+        assert response.json()["total"] == 1
+
+    finally:
+        teardown()
+
+
+def test_list_follow_ups_rejects_due_after_without_timezone():
+    mock_db = MagicMock()
+    setup_admin(mock_db)
+
+    try:
+        response = client.get(
+            base_url(),
+            params={"due_after": "2026-11-29T10:00:00"},
+        )
+
+        assert response.status_code == 422
+        assert response.json()["detail"] == (
+            "Due date must include timezone information"
+        )
+
+    finally:
+        teardown()
+
+
+def test_list_follow_ups_rejects_due_before_without_timezone():
+    mock_db = MagicMock()
+    setup_admin(mock_db)
+
+    try:
+        response = client.get(
+            base_url(),
+            params={"due_before": "2026-11-29T10:00:00"},
+        )
+
+        assert response.status_code == 422
+        assert response.json()["detail"] == (
+            "Due date must include timezone information"
+        )
+
+    finally:
+        teardown()
+
+
+def test_list_follow_ups_rejects_invalid_due_date_range():
+    mock_db = MagicMock()
+    setup_admin(mock_db)
+
+    try:
+        response = client.get(
+            base_url(),
+            params={
+                "due_after": DUE_AT.isoformat(),
+                "due_before": NOW.isoformat(),
+            },
+        )
+
+        assert response.status_code == 422
+        assert response.json()["detail"] == (
+            "due_after must be before or equal to due_before"
+        )
+
+    finally:
+        teardown()
+
 
 # --------------------------------------------------
 # RETRIEVE FOLLOW-UP TESTS
