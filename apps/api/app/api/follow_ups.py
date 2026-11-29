@@ -359,24 +359,35 @@ def list_follow_ups(
     }
 
 
+
 @router.get("/summary")
 def get_follow_up_summary(
     organization_id: str,
+    due_after: Optional[datetime] = Query(default=None),
+    due_before: Optional[datetime] = Query(default=None),
     current_user=Depends(require_admin),
     db: Session = Depends(get_db),
 ):
-    try:
-        organization_uuid = uuid.UUID(organization_id)
-    except (ValueError, TypeError, AttributeError):
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Invalid organization ID",
-        )
+    """Return follow-up metrics and analytics for an organization."""
+    organization_uuid = validate_organization_id(
+        organization_id,
+        current_user,
+    )
 
-    if organization_uuid != current_user.organization_id:
+    if due_after is not None:
+        validate_due_at(due_after)
+
+    if due_before is not None:
+        validate_due_at(due_before)
+
+    if (
+        due_after is not None
+        and due_before is not None
+        and due_after > due_before
+    ):
         raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Access denied to this organization",
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="due_after must be before or equal to due_before",
         )
 
     now = datetime.now(timezone.utc)
@@ -388,9 +399,20 @@ def get_follow_up_summary(
     )
     tomorrow_start = today_start + timedelta(days=1)
 
+    filters = [
+        FollowUp.organization_id == organization_uuid,
+    ]
+
+    if due_after is not None:
+        filters.append(FollowUp.due_at >= due_after)
+
+    if due_before is not None:
+        filters.append(FollowUp.due_at <= due_before)
+
     pending = FollowUp.status == "pending"
 
-    statement = select(
+    # 1. Overall summary metrics.
+    summary_statement = select(
         func.count(FollowUp.id).label("total"),
         func.count(
             case((pending, FollowUp.id))
@@ -427,24 +449,78 @@ def get_follow_up_summary(
                 )
             )
         ).label("upcoming"),
-    ).where(
-        FollowUp.organization_id == organization_uuid
+    ).where(*filters)
+
+    summary_result = db.execute(
+        summary_statement
+    ).one()
+
+    # 2. Assigned-user breakdown, including unassigned follow-ups.
+    assigned_statement = (
+        select(
+            User.id,
+            User.name,
+            func.count(FollowUp.id).label("count"),
+        )
+        .outerjoin(
+            User,
+            (FollowUp.assigned_to == User.id)
+            & (User.organization_id == organization_uuid),
+        )
+        .where(*filters)
+        .group_by(User.id, User.name)
+        .order_by(User.name.asc(), User.id.asc())
     )
 
-    result = db.execute(statement).one()
+    assigned_results = db.execute(
+        assigned_statement
+    ).all()
+
+    assigned_users = [
+        {
+            "user_id": str(row.id) if row.id else None,
+            "name": row.name or "Unassigned",
+            "count": row.count,
+        }
+        for row in assigned_results
+    ]
+
+    # 3. Follow-up-type breakdown.
+    type_statement = (
+        select(
+            FollowUp.follow_up_type,
+            func.count(FollowUp.id).label("count"),
+        )
+        .where(*filters)
+        .group_by(FollowUp.follow_up_type)
+        .order_by(FollowUp.follow_up_type.asc())
+    )
+
+    type_results = db.execute(type_statement).all()
+
+    follow_up_types = [
+        {
+            "follow_up_type": row.follow_up_type,
+            "count": row.count,
+        }
+        for row in type_results
+    ]
 
     return {
         "organization_id": str(organization_uuid),
         "summary": {
-            "total": result.total or 0,
-            "pending": result.pending or 0,
-            "completed": result.completed or 0,
-            "cancelled": result.cancelled or 0,
-            "overdue": result.overdue or 0,
-            "due_today": result.due_today or 0,
-            "upcoming": result.upcoming or 0,
+            "total": summary_result.total or 0,
+            "pending": summary_result.pending or 0,
+            "completed": summary_result.completed or 0,
+            "cancelled": summary_result.cancelled or 0,
+            "overdue": summary_result.overdue or 0,
+            "due_today": summary_result.due_today or 0,
+            "upcoming": summary_result.upcoming or 0,
         },
+        "assigned_users": assigned_users,
+        "follow_up_types": follow_up_types,
     }
+
 
 
 @router.get("/{follow_up_id}")

@@ -1076,9 +1076,11 @@ def test_follow_up_not_found_in_another_organization_scope():
 # --------------------------------------------------
 
 
+
 def test_follow_up_summary_returns_all_metrics():
     mock_db = MagicMock()
-    mock_db.execute.return_value.one.return_value = SimpleNamespace(
+
+    summary = SimpleNamespace(
         total=20,
         pending=8,
         completed=7,
@@ -1087,6 +1089,32 @@ def test_follow_up_summary_returns_all_metrics():
         due_today=3,
         upcoming=3,
     )
+
+    assigned = [
+        SimpleNamespace(
+            id=UUID(ASSIGNED_USER_ID),
+            name="Alex",
+            count=12,
+        ),
+        SimpleNamespace(
+            id=None,
+            name=None,
+            count=8,
+        ),
+    ]
+
+    types = [
+        SimpleNamespace(follow_up_type="call", count=8),
+        SimpleNamespace(follow_up_type="email", count=4),
+        SimpleNamespace(follow_up_type="meeting", count=3),
+        SimpleNamespace(follow_up_type="task", count=5),
+    ]
+
+    mock_db.execute.side_effect = [
+        SimpleNamespace(one=MagicMock(return_value=summary)),
+        SimpleNamespace(all=MagicMock(return_value=assigned)),
+        SimpleNamespace(all=MagicMock(return_value=types)),
+    ]
 
     setup_admin(mock_db)
 
@@ -1105,15 +1133,37 @@ def test_follow_up_summary_returns_all_metrics():
                 "due_today": 3,
                 "upcoming": 3,
             },
+            "assigned_users": [
+                {
+                    "user_id": ASSIGNED_USER_ID,
+                    "name": "Alex",
+                    "count": 12,
+                },
+                {
+                    "user_id": None,
+                    "name": "Unassigned",
+                    "count": 8,
+                },
+            ],
+            "follow_up_types": [
+                {"follow_up_type": "call", "count": 8},
+                {"follow_up_type": "email", "count": 4},
+                {"follow_up_type": "meeting", "count": 3},
+                {"follow_up_type": "task", "count": 5},
+            ],
         }
-        mock_db.execute.assert_called_once()
+
+        assert mock_db.execute.call_count == 3
     finally:
         teardown()
 
 
+
+
 def test_follow_up_summary_returns_zero_metrics_when_empty():
     mock_db = MagicMock()
-    mock_db.execute.return_value.one.return_value = SimpleNamespace(
+
+    summary = SimpleNamespace(
         total=0,
         pending=0,
         completed=0,
@@ -1123,23 +1173,37 @@ def test_follow_up_summary_returns_zero_metrics_when_empty():
         upcoming=0,
     )
 
+    mock_db.execute.side_effect = [
+        SimpleNamespace(one=MagicMock(return_value=summary)),
+        SimpleNamespace(all=MagicMock(return_value=[])),
+        SimpleNamespace(all=MagicMock(return_value=[])),
+    ]
+
     setup_admin(mock_db)
 
     try:
         response = client.get(f"{base_url()}/summary")
 
         assert response.status_code == 200
-        assert response.json()["summary"] == {
-            "total": 0,
-            "pending": 0,
-            "completed": 0,
-            "cancelled": 0,
-            "overdue": 0,
-            "due_today": 0,
-            "upcoming": 0,
+        assert response.json() == {
+            "organization_id": ORG_ID,
+            "summary": {
+                "total": 0,
+                "pending": 0,
+                "completed": 0,
+                "cancelled": 0,
+                "overdue": 0,
+                "due_today": 0,
+                "upcoming": 0,
+            },
+            "assigned_users": [],
+            "follow_up_types": [],
         }
+
+        assert mock_db.execute.call_count == 3
     finally:
         teardown()
+
 
 
 def test_follow_up_summary_rejects_invalid_organization_id():
@@ -1168,5 +1232,99 @@ def test_follow_up_summary_rejects_another_organization():
 
         assert response.status_code == 403
         mock_db.execute.assert_not_called()
+    finally:
+        teardown()
+
+def test_follow_up_summary_rejects_due_after_without_timezone():
+    mock_db = MagicMock()
+    setup_admin(mock_db)
+
+    try:
+        response = client.get(
+            f"{base_url()}/summary",
+            params={"due_after": "2026-11-29T10:00:00"},
+        )
+
+        assert response.status_code == 422
+        mock_db.execute.assert_not_called()
+    finally:
+        teardown()
+
+
+def test_follow_up_summary_rejects_due_before_without_timezone():
+    mock_db = MagicMock()
+    setup_admin(mock_db)
+
+    try:
+        response = client.get(
+            f"{base_url()}/summary",
+            params={"due_before": "2026-11-29T10:00:00"},
+        )
+
+        assert response.status_code == 422
+        mock_db.execute.assert_not_called()
+    finally:
+        teardown()
+
+
+def test_follow_up_summary_rejects_invalid_date_range():
+    mock_db = MagicMock()
+    setup_admin(mock_db)
+
+    try:
+        response = client.get(
+            f"{base_url()}/summary",
+            params={
+                "due_after": "2026-11-30T10:00:00Z",
+                "due_before": "2026-11-29T10:00:00Z",
+            },
+        )
+
+        assert response.status_code == 422
+        assert response.json()["detail"] == (
+            "due_after must be before or equal to due_before"
+        )
+        mock_db.execute.assert_not_called()
+    finally:
+        teardown()
+
+
+def test_follow_up_summary_applies_date_filters_to_all_queries():
+    mock_db = MagicMock()
+
+    summary = SimpleNamespace(
+        total=2,
+        pending=1,
+        completed=1,
+        cancelled=0,
+        overdue=0,
+        due_today=1,
+        upcoming=0,
+    )
+
+    mock_db.execute.side_effect = [
+        SimpleNamespace(one=MagicMock(return_value=summary)),
+        SimpleNamespace(all=MagicMock(return_value=[])),
+        SimpleNamespace(all=MagicMock(return_value=[])),
+    ]
+
+    setup_admin(mock_db)
+
+    try:
+        response = client.get(
+            f"{base_url()}/summary",
+            params={
+                "due_after": "2026-11-01T00:00:00Z",
+                "due_before": "2026-11-30T23:59:59Z",
+            },
+        )
+
+        assert response.status_code == 200
+        assert mock_db.execute.call_count == 3
+
+        for call in mock_db.execute.call_args_list:
+            statement = str(call.args[0])
+            assert "follow_ups.due_at >=" in statement
+            assert "follow_ups.due_at <=" in statement
     finally:
         teardown()
