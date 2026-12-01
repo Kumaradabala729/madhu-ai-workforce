@@ -1088,6 +1088,7 @@ def test_follow_up_summary_returns_all_metrics():
         overdue=2,
         due_today=3,
         upcoming=3,
+
     )
 
     assigned = [
@@ -1095,11 +1096,18 @@ def test_follow_up_summary_returns_all_metrics():
             id=UUID(ASSIGNED_USER_ID),
             name="Alex",
             count=12,
+            pending=5,
+            completed=6,
+            overdue=2,
+
         ),
         SimpleNamespace(
             id=None,
             name=None,
             count=8,
+            pending=3,
+            completed=1,
+            overdue=0,
         ),
     ]
 
@@ -1132,17 +1140,25 @@ def test_follow_up_summary_returns_all_metrics():
                 "overdue": 2,
                 "due_today": 3,
                 "upcoming": 3,
+                "completion_rate": 46.67,
+                "overdue_rate": 25.0,
             },
             "assigned_users": [
                 {
                     "user_id": ASSIGNED_USER_ID,
                     "name": "Alex",
                     "count": 12,
+                    "pending": 5,
+                    "completed": 6,
+                    "overdue": 2,
                 },
                 {
                     "user_id": None,
                     "name": "Unassigned",
                     "count": 8,
+                    "pending": 3,
+                    "completed": 1,
+                    "overdue": 0,
                 },
             ],
             "follow_up_types": [
@@ -1195,6 +1211,8 @@ def test_follow_up_summary_returns_zero_metrics_when_empty():
                 "overdue": 0,
                 "due_today": 0,
                 "upcoming": 0,
+                "completion_rate": 0.0,
+                "overdue_rate": 0.0,
             },
             "assigned_users": [],
             "follow_up_types": [],

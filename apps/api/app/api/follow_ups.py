@@ -455,12 +455,27 @@ def get_follow_up_summary(
         summary_statement
     ).one()
 
-    # 2. Assigned-user breakdown, including unassigned follow-ups.
+
+    # 2. Assigned-user workload breakdown, including unassigned follow-ups.
     assigned_statement = (
         select(
             User.id,
             User.name,
             func.count(FollowUp.id).label("count"),
+            func.count(
+                case((FollowUp.status == "pending", FollowUp.id))
+            ).label("pending"),
+            func.count(
+                case((FollowUp.status == "completed", FollowUp.id))
+            ).label("completed"),
+            func.count(
+                case(
+                    (
+                        pending & (FollowUp.due_at < now),
+                        FollowUp.id,
+                    )
+                )
+            ).label("overdue"),
         )
         .outerjoin(
             User,
@@ -481,9 +496,13 @@ def get_follow_up_summary(
             "user_id": str(row.id) if row.id else None,
             "name": row.name or "Unassigned",
             "count": row.count,
+            "pending": row.pending,
+            "completed": row.completed,
+            "overdue": row.overdue,
         }
         for row in assigned_results
     ]
+
 
     # 3. Follow-up-type breakdown.
     type_statement = (
@@ -506,6 +525,30 @@ def get_follow_up_summary(
         for row in type_results
     ]
 
+    completed_count = summary_result.completed or 0
+    pending_count = summary_result.pending or 0
+    overdue_count = summary_result.overdue or 0
+
+    completion_denominator = completed_count + pending_count
+
+    completion_rate = (
+        round(
+            completed_count * 100 / completion_denominator,
+            2,
+        )
+        if completion_denominator
+        else 0.0
+    )
+
+    overdue_rate = (
+        round(
+            overdue_count * 100 / pending_count,
+            2,
+        )
+        if pending_count
+        else 0.0
+    )
+
     return {
         "organization_id": str(organization_uuid),
         "summary": {
@@ -516,6 +559,8 @@ def get_follow_up_summary(
             "overdue": summary_result.overdue or 0,
             "due_today": summary_result.due_today or 0,
             "upcoming": summary_result.upcoming or 0,
+            "completion_rate": completion_rate,
+            "overdue_rate": overdue_rate,
         },
         "assigned_users": assigned_users,
         "follow_up_types": follow_up_types,
