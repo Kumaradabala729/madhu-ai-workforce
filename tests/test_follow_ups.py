@@ -1535,3 +1535,348 @@ def test_follow_up_summary_handles_zero_productivity_denominators():
         assert users[0]["rank"] is None
     finally:
         teardown()
+
+# --------------------------------------------------
+# FOLLOW-UP PRODUCTIVITY TRENDS TESTS
+# --------------------------------------------------
+
+
+def test_follow_up_trends_rejects_invalid_organization_id():
+    mock_db = MagicMock()
+    setup_admin(mock_db)
+
+    try:
+        response = client.get(
+            "/api/organizations/invalid/follow-ups/trends",
+            params={
+                "start_date": "2026-11-01",
+                "end_date": "2026-11-07",
+            },
+        )
+
+        assert response.status_code == 400
+        mock_db.execute.assert_not_called()
+    finally:
+        teardown()
+
+
+def test_follow_up_trends_rejects_another_organization():
+    mock_db = MagicMock()
+    setup_admin(mock_db)
+
+    try:
+        response = client.get(
+            f"/api/organizations/{OTHER_ORG_ID}/follow-ups/trends",
+            params={
+                "start_date": "2026-11-01",
+                "end_date": "2026-11-07",
+            },
+        )
+
+        assert response.status_code == 403
+        mock_db.execute.assert_not_called()
+    finally:
+        teardown()
+
+
+def test_follow_up_trends_requires_start_and_end_dates():
+    mock_db = MagicMock()
+    setup_admin(mock_db)
+
+    try:
+        response = client.get(f"{base_url()}/trends")
+
+        assert response.status_code == 422
+        mock_db.execute.assert_not_called()
+    finally:
+        teardown()
+
+
+@pytest.mark.parametrize(
+    "params",
+    [
+        {
+            "start_date": "2026-11-10",
+            "end_date": "2026-11-01",
+        },
+        {
+            "start_date": "2026-01-01",
+            "end_date": "2027-01-03",
+        },
+        {
+            "start_date": "invalid",
+            "end_date": "2026-11-07",
+        },
+    ],
+)
+def test_follow_up_trends_rejects_invalid_date_ranges(params):
+    mock_db = MagicMock()
+    setup_admin(mock_db)
+
+    try:
+        response = client.get(
+            f"{base_url()}/trends",
+            params=params,
+        )
+
+        assert response.status_code == 422
+        mock_db.execute.assert_not_called()
+    finally:
+        teardown()
+
+
+def test_follow_up_trends_rejects_invalid_granularity():
+    mock_db = MagicMock()
+    setup_admin(mock_db)
+
+    try:
+        response = client.get(
+            f"{base_url()}/trends",
+            params={
+                "start_date": "2026-11-01",
+                "end_date": "2026-11-07",
+                "granularity": "monthly",
+            },
+        )
+
+        assert response.status_code == 422
+        mock_db.execute.assert_not_called()
+    finally:
+        teardown()
+
+def test_follow_up_trends_returns_daily_metrics_and_assignee_comparisons():
+    mock_db = MagicMock()
+
+    mock_db.execute.side_effect = [
+        SimpleNamespace(
+            all=MagicMock(
+                return_value=[
+                    SimpleNamespace(
+                        period=datetime(2026, 11, 1),
+                        count=3,
+                    ),
+                    SimpleNamespace(
+                        period=datetime(2026, 11, 3),
+                        count=2,
+                    ),
+                ]
+            )
+        ),
+        SimpleNamespace(
+            all=MagicMock(
+                return_value=[
+                    SimpleNamespace(
+                        period=datetime(2026, 11, 2),
+                        count=4,
+                    )
+                ]
+            )
+        ),
+        SimpleNamespace(
+            all=MagicMock(
+                return_value=[
+                    SimpleNamespace(
+                        period=datetime(2026, 11, 1),
+                        count=2,
+                    )
+                ]
+            )
+        ),
+        SimpleNamespace(
+            all=MagicMock(
+                return_value=[
+                    SimpleNamespace(
+                        user_id=UUID(ASSIGNED_USER_ID),
+                        name="Alex",
+                        period=datetime(2026, 11, 2),
+                        completed=3,
+                    ),
+                    SimpleNamespace(
+                        user_id=None,
+                        name=None,
+                        period=datetime(2026, 11, 2),
+                        completed=1,
+                    ),
+                ]
+            )
+        ),
+    ]
+
+    setup_admin(mock_db)
+
+    try:
+        response = client.get(
+            f"{base_url()}/trends",
+            params={
+                "start_date": "2026-11-01",
+                "end_date": "2026-11-03",
+            },
+        )
+
+        assert response.status_code == 200
+
+        data = response.json()
+
+        assert data["organization_id"] == ORG_ID
+        assert data["range"] == {
+            "start_date": "2026-11-01",
+            "end_date": "2026-11-03",
+            "granularity": "daily",
+        }
+
+        assert data["periods"] == [
+            "2026-11-01",
+            "2026-11-02",
+            "2026-11-03",
+        ]
+
+        assert data["series"]["created"] == [
+            {"period": "2026-11-01", "count": 3},
+            {"period": "2026-11-02", "count": 0},
+            {"period": "2026-11-03", "count": 2},
+        ]
+
+        assert data["series"]["completed"] == [
+            {"period": "2026-11-01", "count": 0},
+            {"period": "2026-11-02", "count": 4},
+            {"period": "2026-11-03", "count": 0},
+        ]
+
+        assert data["series"]["current_overdue_backlog"] == [
+            {"period": "2026-11-01", "count": 2},
+            {"period": "2026-11-02", "count": 0},
+            {"period": "2026-11-03", "count": 0},
+        ]
+
+        assert data["assignee_completions"] == [
+            {
+                "user_id": str(UUID(ASSIGNED_USER_ID)),
+                "name": "Alex",
+                "total_completed": 3,
+                "completed": {
+                    "2026-11-01": 0,
+                    "2026-11-02": 3,
+                    "2026-11-03": 0,
+                },
+            },
+            {
+                "user_id": None,
+                "name": "Unassigned",
+                "total_completed": 1,
+                "completed": {
+                    "2026-11-01": 0,
+                    "2026-11-02": 1,
+                    "2026-11-03": 0,
+                },
+            },
+        ]
+
+        assert "not a historical snapshot" in (
+            data["overdue_backlog_note"]
+        )
+
+        assert mock_db.execute.call_count == 4
+
+    finally:
+        teardown()
+
+
+def test_follow_up_trends_returns_weekly_periods_starting_monday():
+    mock_db = MagicMock()
+
+    mock_db.execute.side_effect = [
+        SimpleNamespace(
+            all=MagicMock(return_value=[])
+        ),
+        SimpleNamespace(
+            all=MagicMock(return_value=[])
+        ),
+        SimpleNamespace(
+            all=MagicMock(return_value=[])
+        ),
+        SimpleNamespace(
+            all=MagicMock(return_value=[])
+        ),
+    ]
+
+    setup_admin(mock_db)
+
+    try:
+        response = client.get(
+            f"{base_url()}/trends",
+            params={
+                "start_date": "2026-11-04",
+                "end_date": "2026-11-15",
+                "granularity": "weekly",
+            },
+        )
+
+        assert response.status_code == 200
+
+        data = response.json()
+
+        assert data["periods"] == [
+            "2026-11-02",
+            "2026-11-09",
+        ]
+
+        assert data["range"]["granularity"] == "weekly"
+
+        for series_name in (
+            "created",
+            "completed",
+            "current_overdue_backlog",
+        ):
+            assert data["series"][series_name] == [
+                {"period": "2026-11-02", "count": 0},
+                {"period": "2026-11-09", "count": 0},
+            ]
+
+        assert data["assignee_completions"] == []
+        assert mock_db.execute.call_count == 4
+
+    finally:
+        teardown()
+
+
+def test_follow_up_trends_returns_zero_filled_daily_periods_when_empty():
+    mock_db = MagicMock()
+
+    mock_db.execute.side_effect = [
+        SimpleNamespace(all=MagicMock(return_value=[])),
+        SimpleNamespace(all=MagicMock(return_value=[])),
+        SimpleNamespace(all=MagicMock(return_value=[])),
+        SimpleNamespace(all=MagicMock(return_value=[])),
+    ]
+
+    setup_admin(mock_db)
+
+    try:
+        response = client.get(
+            f"{base_url()}/trends",
+            params={
+                "start_date": "2026-11-01",
+                "end_date": "2026-11-03",
+            },
+        )
+
+        assert response.status_code == 200
+
+        data = response.json()
+
+        assert data["periods"] == [
+            "2026-11-01",
+            "2026-11-02",
+            "2026-11-03",
+        ]
+
+        assert all(
+            item["count"] == 0
+            for series in data["series"].values()
+            for item in series
+        )
+
+        assert data["assignee_completions"] == []
+
+    finally:
+        teardown()

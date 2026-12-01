@@ -1,5 +1,5 @@
 import uuid
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
@@ -623,6 +623,311 @@ def get_follow_up_summary(
         "follow_up_types": follow_up_types,
     }
 
+
+# --------------------------------------------------
+# FOLLOW-UP PRODUCTIVITY TRENDS
+# --------------------------------------------------
+
+
+@router.get("/trends")
+def get_follow_up_trends(
+    organization_id: str,
+    start_date: date = Query(...),
+    end_date: date = Query(...),
+    granularity: str = Query(
+        default="daily",
+        pattern="^(daily|weekly)$",
+    ),
+    current_user=Depends(require_admin),
+    db: Session = Depends(get_db),
+):
+    """Return follow-up productivity trends for an organization."""
+
+    organization_uuid = validate_organization_id(
+        organization_id,
+        current_user,
+    )
+
+    # Validate date range.
+    if end_date < start_date:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="end_date must be on or after start_date",
+        )
+
+    if (end_date - start_date).days > 365:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="Date range cannot exceed 366 days",
+        )
+
+    # Convert inclusive date boundaries to UTC timestamps.
+    start_datetime = datetime(
+        start_date.year,
+        start_date.month,
+        start_date.day,
+        tzinfo=timezone.utc,
+    )
+
+    end_exclusive_date = end_date + timedelta(days=1)
+
+    end_datetime = datetime(
+        end_exclusive_date.year,
+        end_exclusive_date.month,
+        end_exclusive_date.day,
+        tzinfo=timezone.utc,
+    )
+
+    now = datetime.now(timezone.utc)
+
+    # Build zero-filled periods.
+    if granularity == "daily":
+        cursor = start_date
+        last_period = end_date
+        increment = timedelta(days=1)
+    else:
+        cursor = start_date - timedelta(
+            days=start_date.weekday()
+        )
+        last_period = end_date - timedelta(
+            days=end_date.weekday()
+        )
+        increment = timedelta(days=7)
+
+    periods = []
+
+    while cursor <= last_period:
+        periods.append(cursor.isoformat())
+        cursor += increment
+
+    # PostgreSQL UTC period grouping.
+    def period_expression(column):
+        return func.date_trunc(
+            granularity,
+            func.timezone("UTC", column),
+        )
+
+    def period_key(value):
+        if isinstance(value, datetime):
+            value = value.date()
+
+        return value.isoformat()
+
+    def zero_filled_counts():
+        return {
+            period: 0
+            for period in periods
+        }
+
+    # --------------------------------------------------
+    # 1. FOLLOW-UPS CREATED PER PERIOD
+    # --------------------------------------------------
+
+    created_period = period_expression(
+        FollowUp.created_at
+    )
+
+    created_statement = (
+        select(
+            created_period.label("period"),
+            func.count(FollowUp.id).label("count"),
+        )
+        .where(
+            FollowUp.organization_id == organization_uuid,
+            FollowUp.created_at >= start_datetime,
+            FollowUp.created_at < end_datetime,
+        )
+        .group_by(created_period)
+        .order_by(created_period)
+    )
+
+    created_results = db.execute(
+        created_statement
+    ).all()
+
+    created_counts = zero_filled_counts()
+
+    for row in created_results:
+        created_counts[period_key(row.period)] = row.count or 0
+
+    # --------------------------------------------------
+    # 2. FOLLOW-UPS COMPLETED PER PERIOD
+    # --------------------------------------------------
+
+    completed_period = period_expression(
+        FollowUp.completed_at
+    )
+
+    completed_statement = (
+        select(
+            completed_period.label("period"),
+            func.count(FollowUp.id).label("count"),
+        )
+        .where(
+            FollowUp.organization_id == organization_uuid,
+            FollowUp.status == "completed",
+            FollowUp.completed_at >= start_datetime,
+            FollowUp.completed_at < end_datetime,
+        )
+        .group_by(completed_period)
+        .order_by(completed_period)
+    )
+
+    completed_results = db.execute(
+        completed_statement
+    ).all()
+
+    completed_counts = zero_filled_counts()
+
+    for row in completed_results:
+        completed_counts[period_key(row.period)] = row.count or 0
+
+    # --------------------------------------------------
+    # 3. CURRENTLY OVERDUE PENDING BACKLOG
+    # --------------------------------------------------
+
+    overdue_period = period_expression(
+        FollowUp.due_at
+    )
+
+    overdue_statement = (
+        select(
+            overdue_period.label("period"),
+            func.count(FollowUp.id).label("count"),
+        )
+        .where(
+            FollowUp.organization_id == organization_uuid,
+            FollowUp.status == "pending",
+            FollowUp.due_at >= start_datetime,
+            FollowUp.due_at < end_datetime,
+            FollowUp.due_at < now,
+        )
+        .group_by(overdue_period)
+        .order_by(overdue_period)
+    )
+
+    overdue_results = db.execute(
+        overdue_statement
+    ).all()
+
+    overdue_counts = zero_filled_counts()
+
+    for row in overdue_results:
+        overdue_counts[period_key(row.period)] = row.count or 0
+
+    # --------------------------------------------------
+    # 4. ASSIGNEE COMPLETION COMPARISON PER PERIOD
+    # --------------------------------------------------
+
+    assignee_period = period_expression(
+        FollowUp.completed_at
+    )
+
+    assignee_statement = (
+        select(
+            User.id.label("user_id"),
+            User.name.label("name"),
+            assignee_period.label("period"),
+            func.count(FollowUp.id).label("completed"),
+        )
+        .outerjoin(
+            User,
+            (FollowUp.assigned_to == User.id)
+            & (User.organization_id == organization_uuid),
+        )
+        .where(
+            FollowUp.organization_id == organization_uuid,
+            FollowUp.status == "completed",
+            FollowUp.completed_at >= start_datetime,
+            FollowUp.completed_at < end_datetime,
+        )
+        .group_by(
+            User.id,
+            User.name,
+            assignee_period,
+        )
+        .order_by(
+            User.name.asc(),
+            User.id.asc(),
+            assignee_period.asc(),
+        )
+    )
+
+    assignee_results = db.execute(
+        assignee_statement
+    ).all()
+
+    assignee_data = {}
+
+    for row in assignee_results:
+        user_id = (
+            str(row.user_id)
+            if row.user_id
+            else None
+        )
+
+        key = user_id
+
+        if key not in assignee_data:
+            assignee_data[key] = {
+                "user_id": user_id,
+                "name": row.name or "Unassigned",
+                "total_completed": 0,
+                "completed": zero_filled_counts(),
+            }
+
+        count = row.completed or 0
+        period = period_key(row.period)
+
+        assignee_data[key]["completed"][period] = count
+        assignee_data[key]["total_completed"] += count
+
+    assignee_completions = sorted(
+        assignee_data.values(),
+        key=lambda item: (
+            item["name"].casefold(),
+            item["user_id"] or "",
+        ),
+    )
+
+    return {
+        "organization_id": str(organization_uuid),
+        "range": {
+            "start_date": start_date.isoformat(),
+            "end_date": end_date.isoformat(),
+            "granularity": granularity,
+        },
+        "periods": periods,
+        "series": {
+            "created": [
+                {
+                    "period": period,
+                    "count": created_counts[period],
+                }
+                for period in periods
+            ],
+            "completed": [
+                {
+                    "period": period,
+                    "count": completed_counts[period],
+                }
+                for period in periods
+            ],
+            "current_overdue_backlog": [
+                {
+                    "period": period,
+                    "count": overdue_counts[period],
+                }
+                for period in periods
+            ],
+        },
+        "assignee_completions": assignee_completions,
+        "overdue_backlog_note": (
+            "Overdue backlog represents currently pending "
+            "follow-ups grouped by due date. It is not a "
+            "historical snapshot of overdue counts."
+        ),
+    }
 
 
 @router.get("/{follow_up_id}")
