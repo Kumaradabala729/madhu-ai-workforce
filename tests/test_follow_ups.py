@@ -22,7 +22,8 @@ ADMIN_ID = "f00ccf60-0f09-47ba-ae67-2c7eb2b0d245"
 LEAD_ID = "22222222-2222-4222-8222-222222222222"
 FOLLOW_UP_ID = "33333333-3333-4333-8333-333333333333"
 ASSIGNED_USER_ID = "04d10d2d-c299-4799-96ef-3f0026f4a3fa"
-
+OTHER_USER_ID = "14d10d2d-c299-4799-96ef-3f0026f4a3fa"
+THIRD_USER_ID = "24d10d2d-c299-4799-96ef-3f0026f4a3fa"
 NOW = datetime.now(timezone.utc)
 DUE_AT = NOW + timedelta(days=1)
 
@@ -1143,7 +1144,7 @@ def test_follow_up_summary_returns_all_metrics():
                 "completion_rate": 46.67,
                 "overdue_rate": 25.0,
             },
-            "assigned_users": [
+                        "assigned_users": [
                 {
                     "user_id": ASSIGNED_USER_ID,
                     "name": "Alex",
@@ -1151,6 +1152,10 @@ def test_follow_up_summary_returns_all_metrics():
                     "pending": 5,
                     "completed": 6,
                     "overdue": 2,
+                    "completion_rate": 54.55,
+                    "overdue_rate": 40.0,
+                    "workload": 12,
+                    "rank": 1,
                 },
                 {
                     "user_id": None,
@@ -1159,6 +1164,10 @@ def test_follow_up_summary_returns_all_metrics():
                     "pending": 3,
                     "completed": 1,
                     "overdue": 0,
+                    "completion_rate": 25.0,
+                    "overdue_rate": 0.0,
+                    "workload": 8,
+                    "rank": None,
                 },
             ],
             "follow_up_types": [
@@ -1344,5 +1353,185 @@ def test_follow_up_summary_applies_date_filters_to_all_queries():
             statement = str(call.args[0])
             assert "follow_ups.due_at >=" in statement
             assert "follow_ups.due_at <=" in statement
+    finally:
+        teardown()
+
+def test_follow_up_summary_ranks_assigned_users_by_productivity():
+    mock_db = MagicMock()
+
+    summary = SimpleNamespace(
+        total=30,
+        pending=10,
+        completed=15,
+        cancelled=5,
+        overdue=3,
+        due_today=0,
+        upcoming=0,
+    )
+
+    assigned = [
+        SimpleNamespace(
+            id=UUID(ASSIGNED_USER_ID),
+            name="Alex",
+            count=10,
+            pending=5,
+            completed=5,
+            overdue=2,
+        ),
+        SimpleNamespace(
+            id=UUID(OTHER_USER_ID),
+            name="Bob",
+            count=12,
+            pending=4,
+            completed=8,
+            overdue=1,
+        ),
+        SimpleNamespace(
+            id=UUID(THIRD_USER_ID),
+            name="Charlie",
+            count=8,
+            pending=1,
+            completed=7,
+            overdue=0,
+        ),
+    ]
+
+    mock_db.execute.side_effect = [
+        SimpleNamespace(one=MagicMock(return_value=summary)),
+        SimpleNamespace(all=MagicMock(return_value=assigned)),
+        SimpleNamespace(all=MagicMock(return_value=[])),
+    ]
+
+    setup_admin(mock_db)
+
+    try:
+        response = client.get(f"{base_url()}/summary")
+
+        assert response.status_code == 200
+
+        users = response.json()["assigned_users"]
+
+        assert [user["name"] for user in users] == [
+            "Charlie",
+            "Bob",
+            "Alex",
+        ]
+
+        assert [user["rank"] for user in users] == [1, 2, 3]
+
+        assert [user["completion_rate"] for user in users] == [
+            87.5,
+            66.67,
+            50.0,
+        ]
+
+        assert [user["workload"] for user in users] == [
+            8,
+            12,
+            10,
+        ]
+
+        assert mock_db.execute.call_count == 3
+    finally:
+        teardown()
+
+
+def test_follow_up_summary_uses_workload_to_break_ranking_ties():
+    mock_db = MagicMock()
+
+    summary = SimpleNamespace(
+        total=20,
+        pending=10,
+        completed=10,
+        cancelled=0,
+        overdue=0,
+        due_today=0,
+        upcoming=0,
+    )
+
+    assigned = [
+        SimpleNamespace(
+            id=UUID(ASSIGNED_USER_ID),
+            name="Alex",
+            count=10,
+            pending=5,
+            completed=5,
+            overdue=0,
+        ),
+        SimpleNamespace(
+            id=UUID(OTHER_USER_ID),
+            name="Bob",
+            count=14,
+            pending=7,
+            completed=7,
+            overdue=0,
+        ),
+    ]
+
+    mock_db.execute.side_effect = [
+        SimpleNamespace(one=MagicMock(return_value=summary)),
+        SimpleNamespace(all=MagicMock(return_value=assigned)),
+        SimpleNamespace(all=MagicMock(return_value=[])),
+    ]
+
+    setup_admin(mock_db)
+
+    try:
+        response = client.get(f"{base_url()}/summary")
+
+        assert response.status_code == 200
+
+        users = response.json()["assigned_users"]
+
+        assert [user["name"] for user in users] == ["Bob", "Alex"]
+        assert [user["rank"] for user in users] == [1, 2]
+    finally:
+        teardown()
+
+
+def test_follow_up_summary_handles_zero_productivity_denominators():
+    mock_db = MagicMock()
+
+    summary = SimpleNamespace(
+        total=5,
+        pending=0,
+        completed=0,
+        cancelled=5,
+        overdue=0,
+        due_today=0,
+        upcoming=0,
+    )
+
+    assigned = [
+        SimpleNamespace(
+            id=UUID(ASSIGNED_USER_ID),
+            name="Alex",
+            count=5,
+            pending=0,
+            completed=0,
+            overdue=0,
+        ),
+    ]
+
+    mock_db.execute.side_effect = [
+        SimpleNamespace(one=MagicMock(return_value=summary)),
+        SimpleNamespace(all=MagicMock(return_value=assigned)),
+        SimpleNamespace(all=MagicMock(return_value=[])),
+    ]
+
+    setup_admin(mock_db)
+
+    try:
+        response = client.get(f"{base_url()}/summary")
+
+        assert response.status_code == 200
+
+        users = response.json()["assigned_users"]
+
+        assert len(users) == 1
+        assert users[0]["completion_rate"] == 0.0
+        assert users[0]["overdue_rate"] == 0.0
+        assert users[0]["workload"] == 5
+        assert users[0]["rank"] is None
     finally:
         teardown()

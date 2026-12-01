@@ -491,16 +491,73 @@ def get_follow_up_summary(
         assigned_statement
     ).all()
 
-    assigned_users = [
-        {
-            "user_id": str(row.id) if row.id else None,
-            "name": row.name or "Unassigned",
-            "count": row.count,
-            "pending": row.pending,
-            "completed": row.completed,
-            "overdue": row.overdue,
-        }
-        for row in assigned_results
+    assigned_users = []
+
+    for row in assigned_results:
+        user_pending = row.pending or 0
+        user_completed = row.completed or 0
+        user_overdue = row.overdue or 0
+        workload = row.count or 0
+
+        completion_denominator = user_completed + user_pending
+
+        user_completion_rate = (
+            round(
+                user_completed * 100 / completion_denominator,
+                2,
+            )
+            if completion_denominator
+            else 0.0
+        )
+
+        user_overdue_rate = (
+            round(
+                user_overdue * 100 / user_pending,
+                2,
+            )
+            if user_pending
+            else 0.0
+        )
+
+        assigned_users.append(
+            {
+                "user_id": str(row.id) if row.id else None,
+                "name": row.name or "Unassigned",
+                "count": workload,
+                "pending": user_pending,
+                "completed": user_completed,
+                "overdue": user_overdue,
+                "completion_rate": user_completion_rate,
+                "overdue_rate": user_overdue_rate,
+                "workload": workload,
+                "rank": None,
+            }
+        )
+
+    ranked_users = [
+        user
+        for user in assigned_users
+        if user["user_id"] is not None
+        and (user["completed"] + user["pending"]) > 0
+    ]
+
+    ranked_users.sort(
+        key=lambda user: (
+            -user["completion_rate"],
+            -user["workload"],
+            user["name"].casefold(),
+            user["user_id"],
+        )
+    )
+
+    for rank, user in enumerate(ranked_users, start=1):
+        user["rank"] = rank
+
+    assigned_users = ranked_users + [
+        user
+        for user in assigned_users
+        if user["user_id"] is None
+        or (user["completed"] + user["pending"]) == 0
     ]
 
 
