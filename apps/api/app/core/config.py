@@ -1,6 +1,7 @@
 
 from pathlib import Path
 
+from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -14,6 +15,11 @@ class Settings(BaseSettings):
     jwt_secret_key: str
     jwt_algorithm: str = "HS256"
 
+    notification_worker_interval_seconds: int = Field(
+        default=300,
+        gt=0,
+    )
+
     model_config = SettingsConfigDict(
         env_file=BASE_DIR / ".env",
         extra="ignore",
@@ -21,4 +27,3 @@ class Settings(BaseSettings):
 
 
 settings = Settings()
-
