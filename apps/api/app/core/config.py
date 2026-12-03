@@ -6,6 +6,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
 BASE_DIR = Path(__file__).resolve().parents[4]
+LOG_DIR = BASE_DIR / "logs"
 
 
 class Settings(BaseSettings):
@@ -18,6 +19,14 @@ class Settings(BaseSettings):
     notification_worker_interval_seconds: int = Field(
         default=300,
         gt=0,
+    )
+
+    notification_worker_log_path: Path = (
+        LOG_DIR / "notification_worker.log"
+    )
+
+    notification_worker_heartbeat_path: Path = (
+        LOG_DIR / "notification_worker.heartbeat"
     )
 
     model_config = SettingsConfigDict(

@@ -1,7 +1,12 @@
 
+import json
 import logging
 import signal
 import threading
+
+from datetime import datetime, timezone
+from logging.handlers import RotatingFileHandler
+from pathlib import Path
 from typing import Callable, Optional
 
 from sqlalchemy.orm import Session
@@ -16,20 +21,88 @@ from app.services.notification_service import (
 logger = logging.getLogger(__name__)
 
 
+def write_worker_heartbeat(
+    path: Path,
+    *,
+    status: str,
+    result: Optional[dict] = None,
+    now: Optional[datetime] = None,
+) -> None:
+    """Atomically write the latest worker cycle status."""
+    timestamp = now or datetime.now(timezone.utc)
+
+    heartbeat = {
+        "last_cycle_at": timestamp.isoformat(),
+        "status": status,
+        "checked_count": None,
+        "created_count": None,
+        "upcoming_count": None,
+        "overdue_count": None,
+    }
+
+    if result is not None:
+        heartbeat.update(
+            {
+                "checked_count": result["checked_count"],
+                "created_count": result["created_count"],
+                "upcoming_count": result["upcoming_count"],
+                "overdue_count": result["overdue_count"],
+            }
+        )
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+
+    temporary_path = path.with_name(path.name + ".tmp")
+
+    temporary_path.write_text(
+        json.dumps(heartbeat, indent=2),
+        encoding="utf-8",
+    )
+
+    temporary_path.replace(path)
+
+
+def configure_worker_logging() -> None:
+    """Configure console and rotating file logging."""
+    log_path = settings.notification_worker_log_path
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+
+    formatter = logging.Formatter(
+        "%(asctime)s %(levelname)s %(name)s - %(message)s"
+    )
+
+    console_handler = logging.StreamHandler()
+    console_handler.setFormatter(formatter)
+
+    file_handler = RotatingFileHandler(
+        log_path,
+        maxBytes=5 * 1024 * 1024,
+        backupCount=3,
+        encoding="utf-8",
+    )
+    file_handler.setFormatter(formatter)
+
+    logging.basicConfig(
+        level=logging.INFO,
+        handlers=[console_handler, file_handler],
+        force=True,
+    )
+
+
 def run_reminder_worker(
     *,
     stop_event: threading.Event,
     interval_seconds: Optional[int] = None,
     session_factory: Optional[Callable[[], Session]] = None,
+    heartbeat_path: Optional[Path] = None,
 ) -> None:
     """
-    Run the reminder-generation service periodically.
+    Run reminder generation periodically.
 
-    The first execution happens immediately. Each execution gets
+    The first execution happens immediately. Each cycle gets
     its own database session, which is always closed afterward.
-    Individual failures are logged without terminating the worker.
+    Failures are logged and retried on the next cycle.
     """
-
     interval = (
         interval_seconds
         if interval_seconds is not None
@@ -38,8 +111,13 @@ def run_reminder_worker(
 
     if interval <= 0:
         raise ValueError("Worker interval must be positive")
+
     if session_factory is None:
         session_factory = SessionLocal
+
+    if heartbeat_path is None:
+        heartbeat_path = settings.notification_worker_heartbeat_path
+
     logger.info(
         "Notification worker started. Interval: %s seconds",
         interval,
@@ -50,7 +128,6 @@ def run_reminder_worker(
 
         try:
             db = session_factory()
-
             result = generate_follow_up_reminders(db)
 
             logger.info(
@@ -63,11 +140,28 @@ def run_reminder_worker(
                 result["overdue_count"],
             )
 
+            try:
+                write_worker_heartbeat(
+                    heartbeat_path,
+                    status="success",
+                    result=result,
+                )
+            except Exception:
+                logger.exception("Failed to write worker heartbeat")
+
         except Exception:
             logger.exception(
                 "Reminder generation failed. "
                 "The worker will retry on its next cycle."
             )
+
+            try:
+                write_worker_heartbeat(
+                    heartbeat_path,
+                    status="error",
+                )
+            except Exception:
+                logger.exception("Failed to write error heartbeat")
 
         finally:
             if db is not None:
@@ -86,30 +180,18 @@ def run_reminder_worker(
 
 def main() -> None:
     """Start the worker as a standalone process."""
-
-    logging.basicConfig(
-        level=logging.INFO,
-        format=(
-            "%(asctime)s %(levelname)s "
-            "%(name)s - %(message)s"
-        ),
-    )
+    configure_worker_logging()
 
     stop_event = threading.Event()
 
     def request_shutdown(signum, frame):
-        logger.info(
-            "Shutdown signal received: %s",
-            signum,
-        )
+        logger.info("Shutdown signal received: %s", signum)
         stop_event.set()
 
     signal.signal(signal.SIGINT, request_shutdown)
     signal.signal(signal.SIGTERM, request_shutdown)
 
-    run_reminder_worker(
-        stop_event=stop_event,
-    )
+    run_reminder_worker(stop_event=stop_event)
 
 
 if __name__ == "__main__":

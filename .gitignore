@@ -25,6 +25,10 @@ Thumbs.db
 
 # Logs
 *.log
+# Worker runtime files
+logs/
+*.heartbeat
+*.heartbeat.tmp
 
 # Testing
 coverage/
