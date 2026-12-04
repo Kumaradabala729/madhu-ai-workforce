@@ -1,5 +1,6 @@
 
 from fastapi import FastAPI
+from app.api.worker_health import router as worker_health_router
 from sqlalchemy import text
 from app.api.invitations import router as invitations_router
 from app.api.execution_analytics import router as execution_analytics_router
@@ -32,6 +33,7 @@ app.include_router(conversations_router)
 app.include_router(leads_router)
 app.include_router(follow_ups_router)
 app.include_router(notifications_router)
+app.include_router(worker_health_router)
 @app.get("/")
 def root():
     return {

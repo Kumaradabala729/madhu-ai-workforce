@@ -1,0 +1,163 @@
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+from fastapi.testclient import TestClient
+
+from app.main import app
+from app.core.security import get_current_user, require_admin
+from app.api import worker_health
+
+
+client = TestClient(app)
+
+
+def override_admin():
+    return SimpleNamespace(
+        id="admin-test-id",
+        role="admin",
+    )
+
+
+def teardown():
+    app.dependency_overrides.clear()
+
+
+def test_worker_health_returns_healthy_status(monkeypatch):
+    expected = {
+        "status": "healthy",
+        "last_cycle_at": "2026-12-04T10:00:00+00:00",
+        "last_success_at": "2026-12-04T10:00:00+00:00",
+        "last_error": None,
+        "age_seconds": 30,
+        "stale_after_seconds": 900,
+        "checked_count": 10,
+        "created_count": 4,
+        "upcoming_count": 3,
+        "overdue_count": 1,
+    }
+
+    health_mock = Mock(return_value=expected)
+    monkeypatch.setattr(
+        worker_health,
+        "get_worker_health",
+        health_mock,
+    )
+
+    app.dependency_overrides[require_admin] = override_admin
+
+    try:
+        response = client.get("/api/worker/health")
+
+        assert response.status_code == 200
+        assert response.json() == expected
+        health_mock.assert_called_once()
+    finally:
+        teardown()
+
+
+def test_worker_health_returns_stale_status(monkeypatch):
+    expected = {
+        "status": "stale",
+        "last_cycle_at": "2026-12-04T09:00:00+00:00",
+        "last_success_at": "2026-12-04T09:00:00+00:00",
+        "last_error": None,
+        "age_seconds": 3600,
+        "stale_after_seconds": 900,
+    }
+
+    monkeypatch.setattr(
+        worker_health,
+        "get_worker_health",
+        Mock(return_value=expected),
+    )
+
+    app.dependency_overrides[require_admin] = override_admin
+
+    try:
+        response = client.get("/api/worker/health")
+
+        assert response.status_code == 200
+        assert response.json()["status"] == "stale"
+        assert response.json()["age_seconds"] == 3600
+    finally:
+        teardown()
+
+
+def test_worker_health_returns_failed_status(monkeypatch):
+    expected = {
+        "status": "failed",
+        "last_cycle_at": "2026-12-04T10:00:00+00:00",
+        "last_success_at": "2026-12-04T09:00:00+00:00",
+        "last_error": "Database connection failed",
+        "age_seconds": 20,
+        "stale_after_seconds": 900,
+    }
+
+    monkeypatch.setattr(
+        worker_health,
+        "get_worker_health",
+        Mock(return_value=expected),
+    )
+
+    app.dependency_overrides[require_admin] = override_admin
+
+    try:
+        response = client.get("/api/worker/health")
+
+        assert response.status_code == 200
+        assert response.json()["status"] == "failed"
+        assert response.json()["last_error"] == (
+            "Database connection failed"
+        )
+    finally:
+        teardown()
+
+
+def test_worker_health_returns_not_started_status(monkeypatch):
+    expected = {
+        "status": "not_started",
+        "last_cycle_at": None,
+        "last_success_at": None,
+        "last_error": None,
+        "age_seconds": None,
+        "stale_after_seconds": 900,
+    }
+
+    monkeypatch.setattr(
+        worker_health,
+        "get_worker_health",
+        Mock(return_value=expected),
+    )
+
+    app.dependency_overrides[require_admin] = override_admin
+
+    try:
+        response = client.get("/api/worker/health")
+
+        assert response.status_code == 200
+        assert response.json()["status"] == "not_started"
+    finally:
+        teardown()
+
+
+def test_worker_health_rejects_non_admin():
+    app.dependency_overrides[get_current_user] = lambda: (
+        SimpleNamespace(role="member")
+    )
+
+    try:
+        response = client.get("/api/worker/health")
+
+        assert response.status_code == 403
+        assert response.json()["detail"] == "Admin access required"
+    finally:
+        teardown()
+
+
+def test_worker_health_requires_authentication():
+    app.dependency_overrides.clear()
+
+    response = client.get("/api/worker/health")
+
+    assert response.status_code == 401
+    assert response.json()["detail"] == "Not authenticated"
