@@ -26,13 +26,36 @@ def write_worker_heartbeat(
     *,
     status: str,
     result: Optional[dict] = None,
+    error: Optional[str] = None,
     now: Optional[datetime] = None,
 ) -> None:
-    """Atomically write the latest worker cycle status."""
+    """Atomically write worker status while preserving execution history."""
+
     timestamp = now or datetime.now(timezone.utc)
+
+    previous = {}
+
+    if path.exists():
+        try:
+            previous = json.loads(path.read_text(encoding="utf-8"))
+            if not isinstance(previous, dict):
+                previous = {}
+        except (OSError, json.JSONDecodeError):
+            previous = {}
+
+    last_success_at = previous.get("last_success_at")
+    last_error = previous.get("last_error")
+
+    if status == "success":
+        last_success_at = timestamp.isoformat()
+        last_error = None
+    elif status == "error":
+        last_error = error or "Reminder generation failed"
 
     heartbeat = {
         "last_cycle_at": timestamp.isoformat(),
+        "last_success_at": last_success_at,
+        "last_error": last_error,
         "status": status,
         "checked_count": None,
         "created_count": None,
@@ -41,14 +64,12 @@ def write_worker_heartbeat(
     }
 
     if result is not None:
-        heartbeat.update(
-            {
-                "checked_count": result["checked_count"],
-                "created_count": result["created_count"],
-                "upcoming_count": result["upcoming_count"],
-                "overdue_count": result["overdue_count"],
-            }
-        )
+        heartbeat.update({
+            "checked_count": result["checked_count"],
+            "created_count": result["created_count"],
+            "upcoming_count": result["upcoming_count"],
+            "overdue_count": result["overdue_count"],
+        })
 
     path.parent.mkdir(parents=True, exist_ok=True)
 
@@ -149,7 +170,7 @@ def run_reminder_worker(
             except Exception:
                 logger.exception("Failed to write worker heartbeat")
 
-        except Exception:
+        except Exception as exc:
             logger.exception(
                 "Reminder generation failed. "
                 "The worker will retry on its next cycle."
@@ -159,6 +180,7 @@ def run_reminder_worker(
                 write_worker_heartbeat(
                     heartbeat_path,
                     status="error",
+                    error=str(exc),
                 )
             except Exception:
                 logger.exception("Failed to write error heartbeat")

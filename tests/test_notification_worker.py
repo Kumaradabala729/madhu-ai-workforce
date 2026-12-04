@@ -282,3 +282,63 @@ def test_configure_worker_logging_creates_rotating_log(tmp_path):
 
         for handler in handlers:
             handler.close()
+def test_heartbeat_preserves_last_success_after_failure(tmp_path):
+    heartbeat_path = tmp_path / "worker.heartbeat"
+
+    success_time = datetime(
+        2026, 12, 4, 10, 0, tzinfo=timezone.utc
+    )
+    failure_time = datetime(
+        2026, 12, 4, 10, 5, tzinfo=timezone.utc
+    )
+
+    write_worker_heartbeat(
+        heartbeat_path,
+        status="success",
+        result=SUCCESS_RESULT,
+        now=success_time,
+    )
+
+    write_worker_heartbeat(
+        heartbeat_path,
+        status="error",
+        error="Database unavailable",
+        now=failure_time,
+    )
+
+    heartbeat = json.loads(
+        heartbeat_path.read_text(encoding="utf-8")
+    )
+
+    assert heartbeat["status"] == "error"
+    assert heartbeat["last_success_at"] == success_time.isoformat()
+    assert heartbeat["last_error"] == "Database unavailable"
+
+
+def test_heartbeat_clears_previous_error_after_success(tmp_path):
+    heartbeat_path = tmp_path / "worker.heartbeat"
+
+    write_worker_heartbeat(
+        heartbeat_path,
+        status="error",
+        error="Database unavailable",
+    )
+
+    success_time = datetime(
+        2026, 12, 4, 11, 0, tzinfo=timezone.utc
+    )
+
+    write_worker_heartbeat(
+        heartbeat_path,
+        status="success",
+        result=SUCCESS_RESULT,
+        now=success_time,
+    )
+
+    heartbeat = json.loads(
+        heartbeat_path.read_text(encoding="utf-8")
+    )
+
+    assert heartbeat["status"] == "success"
+    assert heartbeat["last_success_at"] == success_time.isoformat()
+    assert heartbeat["last_error"] is None
