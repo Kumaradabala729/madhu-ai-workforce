@@ -161,3 +161,69 @@ def test_worker_health_requires_authentication():
 
     assert response.status_code == 401
     assert response.json()["detail"] == "Not authenticated"
+def test_worker_diagnostics_returns_metadata(monkeypatch):
+    expected = {
+        "worker": {
+            "interval_seconds": 300,
+            "stale_after_seconds": 900,
+        },
+        "heartbeat": {
+            "exists": True,
+            "health": {
+                "status": "healthy",
+                "age_seconds": 30,
+            },
+        },
+        "log": {
+            "available": True,
+            "exists": True,
+            "size_bytes": 2048,
+            "last_modified_at": "2026-12-04T10:00:00+00:00",
+        },
+    }
+
+    diagnostics_mock = Mock(return_value=expected)
+    monkeypatch.setattr(
+        worker_health,
+        "get_worker_diagnostics",
+        diagnostics_mock,
+    )
+
+    app.dependency_overrides[require_admin] = override_admin
+
+    try:
+        response = client.get("/api/worker/diagnostics")
+
+        assert response.status_code == 200
+        assert response.json() == expected
+        diagnostics_mock.assert_called_once_with(
+            heartbeat_path=worker_health.settings.notification_worker_heartbeat_path,
+            log_path=worker_health.settings.notification_worker_log_path,
+            interval_seconds=worker_health.settings.notification_worker_interval_seconds,
+            stale_after_seconds=worker_health.settings.notification_worker_stale_after_seconds,
+        )
+    finally:
+        teardown()
+
+
+def test_worker_diagnostics_rejects_non_admin():
+    app.dependency_overrides[get_current_user] = lambda: (
+        SimpleNamespace(role="member")
+    )
+
+    try:
+        response = client.get("/api/worker/diagnostics")
+
+        assert response.status_code == 403
+        assert response.json()["detail"] == "Admin access required"
+    finally:
+        teardown()
+
+
+def test_worker_diagnostics_requires_authentication():
+    app.dependency_overrides.clear()
+
+    response = client.get("/api/worker/diagnostics")
+
+    assert response.status_code == 401
+    assert response.json()["detail"] == "Not authenticated"
