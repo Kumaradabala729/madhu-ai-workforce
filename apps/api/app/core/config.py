@@ -20,6 +20,10 @@ class Settings(BaseSettings):
         default=300,
         gt=0,
     )
+    notification_worker_retry_interval_seconds: int = Field(
+        default=60,
+        gt=0,
+    )
     notification_worker_stale_after_seconds: int = Field(
         default=900,
         gt=0,

@@ -23,7 +23,12 @@ SUCCESS_RESULT = {
 
 
 class StopAfterFirstWait(Event):
+    def __init__(self):
+        super().__init__()
+        self.wait_timeout = None
+
     def wait(self, timeout=None):
+        self.wait_timeout = timeout
         self.set()
         return True
 
@@ -73,7 +78,50 @@ def test_worker_rejects_non_positive_interval():
             stop_event=Event(),
             interval_seconds=0,
         )
+def test_worker_uses_normal_interval_after_success():
+    stop_event = StopAfterFirstWait()
+    db = MagicMock()
 
+    with patch(
+        "app.workers.notification_worker.generate_follow_up_reminders",
+        return_value=SUCCESS_RESULT,
+    ):
+        run_reminder_worker(
+            stop_event=stop_event,
+            interval_seconds=300,
+            retry_interval_seconds=60,
+            session_factory=MagicMock(return_value=db),
+        )
+
+    assert stop_event.wait_timeout == 300
+
+
+def test_worker_uses_retry_interval_after_failure():
+    stop_event = StopAfterFirstWait()
+    db = MagicMock()
+
+    with patch(
+        "app.workers.notification_worker.generate_follow_up_reminders",
+        side_effect=RuntimeError("Database unavailable"),
+    ):
+        run_reminder_worker(
+            stop_event=stop_event,
+            interval_seconds=300,
+            retry_interval_seconds=60,
+            session_factory=MagicMock(return_value=db),
+        )
+
+    assert stop_event.wait_timeout == 60
+    db.close.assert_called_once()
+
+
+def test_worker_rejects_non_positive_retry_interval():
+    with pytest.raises(ValueError, match="retry interval must be positive"):
+        run_reminder_worker(
+            stop_event=Event(),
+            interval_seconds=300,
+            retry_interval_seconds=0,
+        )
 
 def test_worker_uses_configured_interval_when_not_provided():
     stop_event = StopAfterFirstWait()
@@ -93,6 +141,7 @@ def test_worker_uses_configured_interval_when_not_provided():
         ) as generate,
     ):
         mock_settings.notification_worker_interval_seconds = 45
+        mock_settings.notification_worker_retry_interval_seconds = 60
 
         run_reminder_worker(
             stop_event=stop_event,

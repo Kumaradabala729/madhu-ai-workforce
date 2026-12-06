@@ -110,19 +110,21 @@ def configure_worker_logging() -> None:
     )
 
 
+
 def run_reminder_worker(
     *,
     stop_event: threading.Event,
     interval_seconds: Optional[int] = None,
+    retry_interval_seconds: Optional[int] = None,
     session_factory: Optional[Callable[[], Session]] = None,
     heartbeat_path: Optional[Path] = None,
 ) -> None:
     """
     Run reminder generation periodically.
 
-    The first execution happens immediately. Each cycle gets
-    its own database session, which is always closed afterward.
-    Failures are logged and retried on the next cycle.
+    The first execution happens immediately. Successful cycles
+    use the normal interval, while failed cycles use the retry
+    interval. Each cycle gets its own database session.
     """
     interval = (
         interval_seconds
@@ -130,8 +132,17 @@ def run_reminder_worker(
         else settings.notification_worker_interval_seconds
     )
 
+    retry_interval = (
+        retry_interval_seconds
+        if retry_interval_seconds is not None
+        else settings.notification_worker_retry_interval_seconds
+    )
+
     if interval <= 0:
         raise ValueError("Worker interval must be positive")
+
+    if retry_interval <= 0:
+        raise ValueError("Worker retry interval must be positive")
 
     if session_factory is None:
         session_factory = SessionLocal
@@ -140,12 +151,15 @@ def run_reminder_worker(
         heartbeat_path = settings.notification_worker_heartbeat_path
 
     logger.info(
-        "Notification worker started. Interval: %s seconds",
+        "Notification worker started. "
+        "Interval: %s seconds, retry interval: %s seconds",
         interval,
+        retry_interval,
     )
 
     while not stop_event.is_set():
         db = None
+        next_interval = interval
 
         try:
             db = session_factory()
@@ -171,9 +185,12 @@ def run_reminder_worker(
                 logger.exception("Failed to write worker heartbeat")
 
         except Exception as exc:
+            next_interval = retry_interval
+
             logger.exception(
                 "Reminder generation failed. "
-                "The worker will retry on its next cycle."
+                "Retrying in %s seconds.",
+                retry_interval,
             )
 
             try:
@@ -194,10 +211,11 @@ def run_reminder_worker(
                         "Failed to close notification worker database session"
                     )
 
-        if stop_event.wait(interval):
+        if stop_event.wait(next_interval):
             break
 
     logger.info("Notification worker stopped.")
+
 
 
 def main() -> None:
@@ -213,8 +231,12 @@ def main() -> None:
     signal.signal(signal.SIGINT, request_shutdown)
     signal.signal(signal.SIGTERM, request_shutdown)
 
-    run_reminder_worker(stop_event=stop_event)
-
+    run_reminder_worker(
+        stop_event=stop_event,
+        retry_interval_seconds=(
+            settings.notification_worker_retry_interval_seconds
+        ),
+    )
 
 if __name__ == "__main__":
     main()
