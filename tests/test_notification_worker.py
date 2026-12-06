@@ -391,3 +391,176 @@ def test_heartbeat_clears_previous_error_after_success(tmp_path):
     assert heartbeat["status"] == "success"
     assert heartbeat["last_success_at"] == success_time.isoformat()
     assert heartbeat["last_error"] is None
+def test_heartbeat_tracks_consecutive_failures(tmp_path):
+    heartbeat_path = tmp_path / "worker.heartbeat"
+
+    for expected_count in range(1, 4):
+        write_worker_heartbeat(
+            heartbeat_path,
+            status="error",
+            error="Database unavailable",
+        )
+
+        heartbeat = json.loads(
+            heartbeat_path.read_text(encoding="utf-8")
+        )
+
+        assert heartbeat["consecutive_failures"] == expected_count
+        assert heartbeat["status"] == "error"
+
+
+def test_heartbeat_resets_failures_after_recovery(tmp_path):
+    heartbeat_path = tmp_path / "worker.heartbeat"
+
+    for _ in range(3):
+        write_worker_heartbeat(
+            heartbeat_path,
+            status="error",
+            error="Database unavailable",
+        )
+
+    write_worker_heartbeat(
+        heartbeat_path,
+        status="success",
+        result=SUCCESS_RESULT,
+    )
+
+    heartbeat = json.loads(
+        heartbeat_path.read_text(encoding="utf-8")
+    )
+
+    assert heartbeat["consecutive_failures"] == 0
+    assert heartbeat["status"] == "success"
+    assert heartbeat["last_error"] is None
+    assert heartbeat["last_success_at"] is not None
+
+
+def test_heartbeat_restarts_failure_count_after_recovery(tmp_path):
+    heartbeat_path = tmp_path / "worker.heartbeat"
+
+    for _ in range(3):
+        write_worker_heartbeat(
+            heartbeat_path,
+            status="error",
+            error="Database unavailable",
+        )
+
+    write_worker_heartbeat(
+        heartbeat_path,
+        status="success",
+        result=SUCCESS_RESULT,
+    )
+
+    write_worker_heartbeat(
+        heartbeat_path,
+        status="error",
+        error="Connection lost again",
+    )
+
+    heartbeat = json.loads(
+        heartbeat_path.read_text(encoding="utf-8")
+    )
+
+    assert heartbeat["consecutive_failures"] == 1
+    assert heartbeat["last_error"] == "Connection lost again"
+    assert heartbeat["last_success_at"] is not None
+
+
+@pytest.mark.parametrize(
+    "invalid_count",
+    [-1, "invalid", None, True, 1.5],
+)
+def test_heartbeat_handles_invalid_failure_count(
+    tmp_path,
+    invalid_count,
+):
+    heartbeat_path = tmp_path / "worker.heartbeat"
+
+    heartbeat_path.write_text(
+        json.dumps({
+            "consecutive_failures": invalid_count,
+        }),
+        encoding="utf-8",
+    )
+
+    write_worker_heartbeat(
+        heartbeat_path,
+        status="error",
+        error="Database unavailable",
+    )
+
+    heartbeat = json.loads(
+        heartbeat_path.read_text(encoding="utf-8")
+    )
+
+    assert heartbeat["consecutive_failures"] == 1
+def test_worker_recovers_after_consecutive_failures(tmp_path):
+    heartbeat_path = tmp_path / "worker.heartbeat"
+    wait_intervals = []
+    failure_counts = []
+    heartbeat_statuses = []
+
+    class StopAfterThreeCycles(Event):
+        def wait(self, timeout=None):
+            wait_intervals.append(timeout)
+
+            heartbeat = json.loads(
+                heartbeat_path.read_text(encoding="utf-8")
+            )
+
+            failure_counts.append(
+                heartbeat["consecutive_failures"]
+            )
+
+            heartbeat_statuses.append(
+                heartbeat["status"]
+            )
+
+            if len(wait_intervals) >= 3:
+                self.set()
+                return True
+
+            return False
+
+    stop_event = StopAfterThreeCycles()
+
+    sessions = [MagicMock() for _ in range(3)]
+    session_factory = MagicMock(side_effect=sessions)
+
+    with patch(
+        "app.workers.notification_worker.generate_follow_up_reminders",
+        side_effect=[
+            RuntimeError("Database unavailable"),
+            RuntimeError("Connection timeout"),
+            SUCCESS_RESULT,
+        ],
+    ) as generate:
+        run_reminder_worker(
+            stop_event=stop_event,
+            interval_seconds=300,
+            retry_interval_seconds=60,
+            session_factory=session_factory,
+            heartbeat_path=heartbeat_path,
+        )
+
+    assert wait_intervals == [60, 60, 300]
+    assert failure_counts == [1, 2, 0]
+    assert heartbeat_statuses == [
+        "error",
+        "error",
+        "success",
+    ]
+
+    assert generate.call_count == 3
+    assert session_factory.call_count == 3
+
+    for db in sessions:
+        db.close.assert_called_once()
+
+    heartbeat = json.loads(
+        heartbeat_path.read_text(encoding="utf-8")
+    )
+
+    assert heartbeat["consecutive_failures"] == 0
+    assert heartbeat["last_error"] is None
+    assert heartbeat["last_success_at"] is not None

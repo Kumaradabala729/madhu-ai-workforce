@@ -46,16 +46,28 @@ def write_worker_heartbeat(
     last_success_at = previous.get("last_success_at")
     last_error = previous.get("last_error")
 
+    consecutive_failures = previous.get("consecutive_failures", 0)
+
+    if (
+        type(consecutive_failures) is not int
+        or consecutive_failures < 0
+    ):
+        consecutive_failures = 0
+
     if status == "success":
         last_success_at = timestamp.isoformat()
         last_error = None
+        consecutive_failures = 0
+
     elif status == "error":
         last_error = error or "Reminder generation failed"
+        consecutive_failures += 1
 
     heartbeat = {
         "last_cycle_at": timestamp.isoformat(),
         "last_success_at": last_success_at,
         "last_error": last_error,
+        "consecutive_failures": consecutive_failures,
         "status": status,
         "checked_count": None,
         "created_count": None,

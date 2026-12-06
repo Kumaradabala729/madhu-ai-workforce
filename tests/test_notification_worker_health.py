@@ -111,3 +111,110 @@ def test_health_handles_valid_json_with_wrong_structure(tmp_path):
 
     assert result["status"] == "failed"
     assert "JSON object" in result["last_error"]
+@pytest.mark.parametrize(
+    "heartbeat_status,failure_count,expected_status",
+    [
+        ("success", 0, "healthy"),
+        ("error", 1, "failed"),
+        ("error", 3, "failed"),
+    ],
+)
+def test_health_returns_consecutive_failures(
+    tmp_path,
+    heartbeat_status,
+    failure_count,
+    expected_status,
+):
+    path = tmp_path / "worker.heartbeat"
+    now = datetime.now(timezone.utc)
+
+    path.write_text(json.dumps({
+        "last_cycle_at": now.isoformat(),
+        "status": heartbeat_status,
+        "consecutive_failures": failure_count,
+    }), encoding="utf-8")
+
+    result = get_worker_health(path, now=now)
+
+    assert result["status"] == expected_status
+    assert result["consecutive_failures"] == failure_count
+
+
+def test_health_preserves_failure_count_when_stale(tmp_path):
+    path = tmp_path / "worker.heartbeat"
+    now = datetime.now(timezone.utc)
+    old_time = now - timedelta(minutes=20)
+
+    path.write_text(json.dumps({
+        "last_cycle_at": old_time.isoformat(),
+        "status": "error",
+        "consecutive_failures": 4,
+    }), encoding="utf-8")
+
+    result = get_worker_health(
+        path,
+        stale_after_seconds=900,
+        now=now,
+    )
+
+    assert result["status"] == "stale"
+    assert result["consecutive_failures"] == 4
+
+
+def test_health_returns_unknown_count_when_not_started(tmp_path):
+    result = get_worker_health(
+        tmp_path / "missing.heartbeat"
+    )
+
+    assert result["status"] == "not_started"
+    assert result["consecutive_failures"] is None
+
+
+def test_health_supports_legacy_heartbeat(tmp_path):
+    path = tmp_path / "worker.heartbeat"
+    now = datetime.now(timezone.utc)
+
+    path.write_text(json.dumps({
+        "last_cycle_at": now.isoformat(),
+        "status": "success",
+    }), encoding="utf-8")
+
+    result = get_worker_health(path, now=now)
+
+    assert result["status"] == "healthy"
+    assert result["consecutive_failures"] == 0
+
+
+@pytest.mark.parametrize(
+    "invalid_count",
+    [-1, "invalid", None, True, 1.5],
+)
+def test_health_handles_invalid_failure_count(
+    tmp_path,
+    invalid_count,
+):
+    path = tmp_path / "worker.heartbeat"
+    now = datetime.now(timezone.utc)
+
+    path.write_text(json.dumps({
+        "last_cycle_at": now.isoformat(),
+        "status": "error",
+        "consecutive_failures": invalid_count,
+    }), encoding="utf-8")
+
+    result = get_worker_health(path, now=now)
+
+    assert result["status"] == "failed"
+    assert result["consecutive_failures"] is None
+
+
+def test_health_returns_unknown_count_for_corrupted_heartbeat(
+    tmp_path,
+):
+    path = tmp_path / "worker.heartbeat"
+    path.write_text("invalid json", encoding="utf-8")
+
+    result = get_worker_health(path)
+
+    assert result["status"] == "failed"
+    assert result["consecutive_failures"] is None

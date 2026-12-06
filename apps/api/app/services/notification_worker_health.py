@@ -33,6 +33,7 @@ def get_worker_health(
             "last_cycle_at": None,
             "last_success_at": None,
             "last_error": None,
+            "consecutive_failures": None,
             "age_seconds": None,
             "stale_after_seconds": stale_after_seconds,
         }
@@ -63,9 +64,18 @@ def get_worker_health(
             "last_cycle_at": None,
             "last_success_at": None,
             "last_error": f"Invalid heartbeat: {exc}",
+            "consecutive_failures": None,
             "age_seconds": None,
             "stale_after_seconds": stale_after_seconds,
         }
+
+    consecutive_failures = heartbeat.get("consecutive_failures", 0)
+
+    if (
+        type(consecutive_failures) is not int
+        or consecutive_failures < 0
+    ):
+        consecutive_failures = None
 
     age_seconds = max(
         0,
@@ -84,6 +94,7 @@ def get_worker_health(
         "last_cycle_at": heartbeat.get("last_cycle_at"),
         "last_success_at": heartbeat.get("last_success_at"),
         "last_error": heartbeat.get("last_error"),
+        "consecutive_failures": consecutive_failures,
         "age_seconds": age_seconds,
         "stale_after_seconds": stale_after_seconds,
         "checked_count": heartbeat.get("checked_count"),
