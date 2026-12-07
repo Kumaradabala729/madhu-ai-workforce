@@ -70,3 +70,17 @@ class AIEmployee(Base):
         Text,
         nullable=True,
     )
+    communication_tone: Mapped[Optional[str]] = mapped_column(
+        String(100),
+        nullable=True,
+    )
+
+    secondary_language: Mapped[Optional[str]] = mapped_column(
+        String(20),
+        nullable=True,
+    )
+
+    behavioral_rules: Mapped[Optional[str]] = mapped_column(
+        Text,
+        nullable=True,
+    )

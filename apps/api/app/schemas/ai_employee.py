@@ -1,4 +1,3 @@
-
 from typing import Optional
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -15,18 +14,68 @@ class AIEmployeeCreateRequest(BaseModel):
     system_prompt: Optional[str] = None
     responsibilities: Optional[str] = None
 
+    # Communication and behavioural configuration
+    communication_tone: Optional[str] = Field(
+        default=None,
+        max_length=100,
+    )
+
+    secondary_language: Optional[str] = Field(
+        default=None,
+        min_length=2,
+        max_length=20,
+    )
+
+    behavioral_rules: Optional[str] = Field(
+        default=None,
+        max_length=10000,
+    )
+
 
 class AIEmployeeUpdateRequest(BaseModel):
-    name: Optional[str] = Field(default=None, min_length=1, max_length=100)
-    role: Optional[str] = Field(default=None, min_length=1, max_length=50)
+    name: Optional[str] = Field(
+        default=None,
+        min_length=1,
+        max_length=100,
+    )
+
+    role: Optional[str] = Field(
+        default=None,
+        min_length=1,
+        max_length=50,
+    )
+
     description: Optional[str] = None
-    language: Optional[str] = Field(default=None, min_length=2, max_length=20)
+
+    language: Optional[str] = Field(
+        default=None,
+        min_length=2,
+        max_length=20,
+    )
+
     status: Optional[str] = None
 
     # AI Employee configuration
     personality: Optional[str] = Field(default=None, max_length=100)
     system_prompt: Optional[str] = None
     responsibilities: Optional[str] = None
+
+    # Communication and behavioural configuration
+    communication_tone: Optional[str] = Field(
+        default=None,
+        max_length=100,
+    )
+
+    secondary_language: Optional[str] = Field(
+        default=None,
+        min_length=2,
+        max_length=20,
+    )
+
+    behavioral_rules: Optional[str] = Field(
+        default=None,
+        max_length=10000,
+    )
 
 
 class AIEmployeeResponse(BaseModel):
@@ -42,5 +91,10 @@ class AIEmployeeResponse(BaseModel):
     personality: Optional[str]
     system_prompt: Optional[str]
     responsibilities: Optional[str]
+
+    # Communication and behavioural configuration
+    communication_tone: Optional[str] = None
+    secondary_language: Optional[str] = None
+    behavioral_rules: Optional[str] = None
 
     model_config = ConfigDict(from_attributes=True)

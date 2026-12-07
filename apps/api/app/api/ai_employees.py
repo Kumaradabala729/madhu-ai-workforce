@@ -12,7 +12,9 @@ from app.schemas.ai_employee import (
     AIEmployeeCreateRequest,
     AIEmployeeUpdateRequest,
 )
-
+from app.services.ai_employee_config import (
+    validate_language_configuration,
+)
 router = APIRouter(
     prefix="/api/organizations/{organization_id}/ai-employees",
     tags=["AI Employees"],
@@ -62,6 +64,9 @@ def serialize_employee(employee: AIEmployee) -> dict:
         "personality": employee.personality,
         "system_prompt": employee.system_prompt,
         "responsibilities": employee.responsibilities,
+        "communication_tone": employee.communication_tone,
+        "secondary_language": employee.secondary_language,
+        "behavioral_rules": employee.behavioral_rules,
     }
 
 
@@ -86,8 +91,13 @@ def get_employee(
 
     return employee
 
-def validate_activation_requirements(employee: AIEmployee):
-    """Ensure an AI employee has all required configuration before activation."""
+def validate_activation_requirements(
+    employee: AIEmployee,
+    updates: dict = None,
+):
+    """Validate the effective configuration required for activation."""
+    updates = updates if updates is not None else {}
+
     required_fields = {
         "name": employee.name,
         "role": employee.role,
@@ -97,9 +107,14 @@ def validate_activation_requirements(employee: AIEmployee):
         "responsibilities": employee.responsibilities,
     }
 
+    effective_fields = {
+        field: updates.get(field, value)
+        for field, value in required_fields.items()
+    }
+
     missing_fields = [
         field
-        for field, value in required_fields.items()
+        for field, value in effective_fields.items()
         if value is None or not value.strip()
     ]
 
@@ -107,7 +122,10 @@ def validate_activation_requirements(employee: AIEmployee):
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail={
-                "message": "Complete the employee configuration before activation",
+                "message": (
+                    "Complete the employee configuration "
+                    "before activation"
+                ),
                 "missing_fields": missing_fields,
             },
         )
@@ -201,6 +219,34 @@ def create_ai_employee(
         if request.responsibilities is not None
         else None
     )
+    communication_tone = (
+        request.communication_tone.strip() or None
+        if request.communication_tone is not None
+        else None
+    )
+
+    secondary_language = (
+        request.secondary_language.strip() or None
+        if request.secondary_language is not None
+        else None
+    )
+
+    behavioral_rules = (
+        request.behavioral_rules.strip() or None
+        if request.behavioral_rules is not None
+        else None
+    )
+
+    try:
+        validate_language_configuration(
+            primary_language=language,
+            secondary_language=secondary_language,
+        )
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=str(exc),
+        ) from exc
 
     employee = AIEmployee(
         organization_id=organization_uuid,
@@ -212,6 +258,9 @@ def create_ai_employee(
         personality=personality,
         system_prompt=system_prompt,
         responsibilities=responsibilities,
+        communication_tone=communication_tone,
+        secondary_language=secondary_language,
+        behavioral_rules=behavioral_rules,
     )
 
     try:
@@ -393,6 +442,37 @@ def update_ai_employee(
         if field in updates and updates[field] is not None:
             updates[field] = updates[field].strip()
 
+    optional_configuration_fields = (
+        "communication_tone",
+        "secondary_language",
+        "behavioral_rules",
+    )
+
+    for field in optional_configuration_fields:
+        if field in updates and updates[field] is not None:
+            updates[field] = updates[field].strip() or None
+    if "language" in updates or "secondary_language" in updates:
+        try:
+            validate_language_configuration(
+                primary_language=updates.get(
+                    "language",
+                    employee.language,
+                ),
+                secondary_language=updates.get(
+                    "secondary_language",
+                    employee.secondary_language,
+                ),
+            )
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail=str(exc),
+            ) from exc
+    if employee.status == "active":
+        validate_activation_requirements(
+            employee,
+            updates=updates,
+        )
     try:
         for field, value in updates.items():
             setattr(employee, field, value)

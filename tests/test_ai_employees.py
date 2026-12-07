@@ -46,6 +46,9 @@ def make_employee(
     personality=None,
     system_prompt=None,
     responsibilities=None,
+    communication_tone=None,
+    secondary_language=None,
+    behavioral_rules=None,
 ):
     return SimpleNamespace(
         id=UUID(employee_id),
@@ -58,6 +61,9 @@ def make_employee(
         personality=personality,
         system_prompt=system_prompt,
         responsibilities=responsibilities,
+        communication_tone=communication_tone,
+        secondary_language=secondary_language,
+        behavioral_rules=behavioral_rules,
     )
 
 
@@ -583,5 +589,256 @@ def test_lifecycle_change_rolls_back_on_database_failure():
 
         assert response.status_code == 500
         mock_db.rollback.assert_called_once()
+    finally:
+        teardown()
+def test_create_employee_with_extended_configuration():
+    mock_db = MagicMock()
+
+    def assign_employee_id(instance):
+        instance.id = UUID(EMPLOYEE_ID)
+
+    mock_db.add.side_effect = assign_employee_id
+    setup_admin(mock_db)
+
+    try:
+        response = client.post(
+            f"/api/organizations/{ORG_ID}/ai-employees",
+            json={
+                "name": "Maya",
+                "language": "te",
+                "secondary_language": "en",
+                "communication_tone": " Friendly and professional ",
+                "behavioral_rules": " Never invent course fees. ",
+            },
+        )
+
+        assert response.status_code == 201
+
+        data = response.json()["employee"]
+
+        assert data["language"] == "te"
+        assert data["secondary_language"] == "en"
+        assert data["communication_tone"] == "Friendly and professional"
+        assert data["behavioral_rules"] == "Never invent course fees."
+
+        employee = mock_db.add.call_args[0][0]
+
+        assert employee.secondary_language == "en"
+        assert employee.communication_tone == "Friendly and professional"
+        assert employee.behavioral_rules == "Never invent course fees."
+
+        mock_db.commit.assert_called_once()
+    finally:
+        teardown()
+
+
+def test_update_extended_employee_configuration():
+    employee = make_employee()
+    mock_db = MagicMock()
+    mock_db.execute.return_value.scalar_one_or_none.return_value = employee
+
+    setup_admin(mock_db)
+
+    try:
+        response = client.patch(
+            f"/api/organizations/{ORG_ID}/ai-employees/{EMPLOYEE_ID}",
+            json={
+                "language": "te",
+                "secondary_language": "en",
+                "communication_tone": "Natural and conversational",
+                "behavioral_rules": "Never guarantee placements.",
+            },
+        )
+
+        assert response.status_code == 200
+
+        data = response.json()["employee"]
+
+        assert data["language"] == "te"
+        assert data["secondary_language"] == "en"
+        assert data["communication_tone"] == "Natural and conversational"
+        assert data["behavioral_rules"] == "Never guarantee placements."
+
+        mock_db.commit.assert_called_once()
+    finally:
+        teardown()
+
+
+def test_create_employee_rejects_duplicate_languages():
+    mock_db = MagicMock()
+    setup_admin(mock_db)
+
+    try:
+        response = client.post(
+            f"/api/organizations/{ORG_ID}/ai-employees",
+            json={
+                "name": "Maya",
+                "language": "te",
+                "secondary_language": "Telugu",
+            },
+        )
+
+        assert response.status_code == 422
+
+        assert response.json()["detail"] == (
+            "Primary and secondary languages must be different"
+        )
+
+        mock_db.add.assert_not_called()
+        mock_db.commit.assert_not_called()
+    finally:
+        teardown()
+
+
+def test_update_employee_rejects_duplicate_languages():
+    employee = make_employee(
+        language="te",
+        secondary_language="en",
+    )
+
+    mock_db = MagicMock()
+    mock_db.execute.return_value.scalar_one_or_none.return_value = employee
+
+    setup_admin(mock_db)
+
+    try:
+        response = client.patch(
+            f"/api/organizations/{ORG_ID}/ai-employees/{EMPLOYEE_ID}",
+            json={"secondary_language": "TE"},
+        )
+
+        assert response.status_code == 422
+        assert employee.secondary_language == "en"
+
+        mock_db.commit.assert_not_called()
+    finally:
+        teardown()
+
+
+def test_employee_can_clear_optional_configuration():
+    employee = make_employee(
+        communication_tone="Friendly",
+        secondary_language="te",
+        behavioral_rules="Answer accurately.",
+    )
+
+    mock_db = MagicMock()
+    mock_db.execute.return_value.scalar_one_or_none.return_value = employee
+
+    setup_admin(mock_db)
+
+    try:
+        response = client.patch(
+            f"/api/organizations/{ORG_ID}/ai-employees/{EMPLOYEE_ID}",
+            json={
+                "communication_tone": None,
+                "secondary_language": None,
+                "behavioral_rules": None,
+            },
+        )
+
+        assert response.status_code == 200
+
+        data = response.json()["employee"]
+
+        assert data["communication_tone"] is None
+        assert data["secondary_language"] is None
+        assert data["behavioral_rules"] is None
+
+        mock_db.commit.assert_called_once()
+    finally:
+        teardown()
+
+
+def test_active_employee_rejects_incomplete_configuration():
+    employee = make_employee(
+        status="active",
+        personality="Friendly",
+        system_prompt="Help customers.",
+        responsibilities="Answer enquiries.",
+    )
+
+    mock_db = MagicMock()
+    mock_db.execute.return_value.scalar_one_or_none.return_value = employee
+
+    setup_admin(mock_db)
+
+    try:
+        response = client.patch(
+            f"/api/organizations/{ORG_ID}/ai-employees/{EMPLOYEE_ID}",
+            json={"system_prompt": None},
+        )
+
+        assert response.status_code == 422
+
+        assert "system_prompt" in (
+            response.json()["detail"]["missing_fields"]
+        )
+
+        assert employee.system_prompt == "Help customers."
+
+        mock_db.commit.assert_not_called()
+    finally:
+        teardown()
+
+
+def test_active_employee_accepts_valid_configuration_update():
+    employee = make_employee(
+        status="active",
+        personality="Friendly",
+        system_prompt="Help customers.",
+        responsibilities="Answer enquiries.",
+    )
+
+    mock_db = MagicMock()
+    mock_db.execute.return_value.scalar_one_or_none.return_value = employee
+
+    setup_admin(mock_db)
+
+    try:
+        response = client.patch(
+            f"/api/organizations/{ORG_ID}/ai-employees/{EMPLOYEE_ID}",
+            json={
+                "personality": "Friendly and confident",
+                "communication_tone": "Professional",
+            },
+        )
+
+        assert response.status_code == 200
+
+        data = response.json()["employee"]
+
+        assert data["status"] == "active"
+        assert data["personality"] == "Friendly and confident"
+        assert data["communication_tone"] == "Professional"
+
+        mock_db.commit.assert_called_once()
+    finally:
+        teardown()
+
+
+def test_draft_employee_can_clear_required_configuration():
+    employee = make_employee(
+        status="draft",
+        personality="Friendly",
+        system_prompt="Help customers.",
+        responsibilities="Answer enquiries.",
+    )
+
+    mock_db = MagicMock()
+    mock_db.execute.return_value.scalar_one_or_none.return_value = employee
+
+    setup_admin(mock_db)
+
+    try:
+        response = client.patch(
+            f"/api/organizations/{ORG_ID}/ai-employees/{EMPLOYEE_ID}",
+            json={"system_prompt": None},
+        )
+
+        assert response.status_code == 200
+        assert response.json()["employee"]["system_prompt"] is None
+
+        mock_db.commit.assert_called_once()
     finally:
         teardown()
