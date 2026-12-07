@@ -35,7 +35,9 @@ class Settings(BaseSettings):
     notification_worker_heartbeat_path: Path = (
         LOG_DIR / "notification_worker.heartbeat"
     )
-
+    notification_worker_lock_path: Path = (
+        LOG_DIR / "notification_worker.lock"
+    )
     model_config = SettingsConfigDict(
         env_file=BASE_DIR / ".env",
         extra="ignore",

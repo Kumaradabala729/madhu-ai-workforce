@@ -16,7 +16,10 @@ from app.db.session import SessionLocal
 from app.services.notification_service import (
     generate_follow_up_reminders,
 )
-
+from app.workers.worker_lock import (
+    WorkerAlreadyRunningError,
+    acquire_worker_lock,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -231,9 +234,7 @@ def run_reminder_worker(
 
 
 def main() -> None:
-    """Start the worker as a standalone process."""
-    configure_worker_logging()
-
+    """Start the worker as a standalone, single-instance process."""
     stop_event = threading.Event()
 
     def request_shutdown(signum, frame):
@@ -243,12 +244,32 @@ def main() -> None:
     signal.signal(signal.SIGINT, request_shutdown)
     signal.signal(signal.SIGTERM, request_shutdown)
 
-    run_reminder_worker(
-        stop_event=stop_event,
-        retry_interval_seconds=(
-            settings.notification_worker_retry_interval_seconds
-        ),
-    )
+    try:
+        with acquire_worker_lock(
+            settings.notification_worker_lock_path
+        ):
+            configure_worker_logging()
+
+            logger.info(
+                "Worker process lock acquired: %s",
+                settings.notification_worker_lock_path,
+            )
+
+            try:
+                run_reminder_worker(
+                    stop_event=stop_event,
+                    retry_interval_seconds=(
+                        settings.notification_worker_retry_interval_seconds
+                    ),
+                )
+            finally:
+                logger.info("Releasing worker process lock")
+
+    except WorkerAlreadyRunningError as exc:
+        raise SystemExit(
+            f"Notification worker startup rejected: {exc}"
+        ) from exc
+
 
 if __name__ == "__main__":
     main()
