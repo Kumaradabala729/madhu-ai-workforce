@@ -24,7 +24,35 @@ from app.schemas.conversation import (
     ConversationUpdateRequest,
     MessageCreateRequest,
 )
+from app.schemas.conversation_generation import (
+    ConversationGenerationRequest,
+    ConversationGenerationResponse,
+)
 
+from app.services.conversation_engine import (
+    generate_conversation_response,
+    ConversationEngineError,
+    ConversationValidationError,
+    ConversationNotFoundError,
+    ConversationAccessError,
+    ConversationStateError,
+    ConversationHistoryError,
+    ConversationPersistenceError,
+    ConversationConflictError,
+)
+
+from app.services.llm_providers.base import (
+    LLMError,
+    LLMDisabledError,
+    LLMConfigurationError,
+    LLMAuthenticationError,
+    LLMRequestError,
+    LLMResponseError,
+    LLMTimeoutError,
+    LLMConnectionError,
+    LLMRateLimitError,
+    LLMProviderError,
+)
 
 router = APIRouter(
     prefix="/api/organizations/{organization_id}/ai-employees/{employee_id}/conversations",
@@ -741,3 +769,164 @@ def retrieve_conversation_summary(
             if conversation.summary_updated_at else None
         ),
     }
+# --------------------------------------------------
+# GENERATE AI CONVERSATION RESPONSE
+# --------------------------------------------------
+
+
+@router.post(
+    "/{conversation_id}/generate",
+    response_model=ConversationGenerationResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+def generate_conversation_message(
+    organization_id: str,
+    employee_id: str,
+    conversation_id: str,
+    request: ConversationGenerationRequest,
+    db: Session = Depends(get_db),
+    current_user=Depends(require_admin),
+):
+    """
+    Generate and persist an AI conversation response.
+
+    Requires an authorized organization administrator,
+    an active AI employee, and an active conversation.
+    """
+
+    organization_uuid = validate_organization_id(
+        organization_id,
+        current_user,
+    )
+
+    employee_uuid = validate_employee_id(
+        employee_id,
+    )
+
+    conversation_uuid = validate_conversation_id(
+        conversation_id,
+    )
+
+    try:
+
+        return generate_conversation_response(
+            db,
+            organization_uuid,
+            employee_uuid,
+            conversation_uuid,
+            request,
+        )
+
+    except ConversationValidationError:
+
+        raise HTTPException(
+            status_code=422,
+            detail="Invalid conversation generation request",
+        ) from None
+
+    except ConversationNotFoundError:
+
+        raise HTTPException(
+            status_code=404,
+            detail="Conversation or AI employee not found",
+        ) from None
+
+    except ConversationAccessError:
+
+        raise HTTPException(
+            status_code=403,
+            detail="Access denied to conversation",
+        ) from None
+
+    except ConversationStateError:
+
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                "Conversation and AI employee "
+                "must both be active"
+            ),
+        ) from None
+
+    except ConversationConflictError:
+
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                "Conversation changed during generation. "
+                "Please retry the request."
+            ),
+        ) from None
+
+    except LLMDisabledError:
+
+        raise HTTPException(
+            status_code=503,
+            detail="AI generation is currently disabled",
+        ) from None
+
+    except (
+        LLMConfigurationError,
+        LLMAuthenticationError,
+    ):
+
+        raise HTTPException(
+            status_code=503,
+            detail="AI generation is currently unavailable",
+        ) from None
+
+    except LLMTimeoutError:
+
+        raise HTTPException(
+            status_code=504,
+            detail="AI generation request timed out",
+        ) from None
+
+    except LLMRateLimitError:
+
+        raise HTTPException(
+            status_code=429,
+            detail=(
+                "AI generation rate limit reached. "
+                "Please try again later."
+            ),
+        ) from None
+
+    except LLMConnectionError:
+
+        raise HTTPException(
+            status_code=503,
+            detail="Unable to connect to AI provider",
+        ) from None
+
+    except (
+        LLMRequestError,
+        LLMResponseError,
+        LLMProviderError,
+    ):
+
+        raise HTTPException(
+            status_code=502,
+            detail="AI provider could not generate a response",
+        ) from None
+
+    except ConversationHistoryError:
+
+        raise HTTPException(
+            status_code=500,
+            detail="Unable to retrieve conversation history",
+        ) from None
+
+    except ConversationPersistenceError:
+
+        raise HTTPException(
+            status_code=500,
+            detail="Unable to save generated conversation",
+        ) from None
+
+    except (ConversationEngineError, LLMError):
+
+        raise HTTPException(
+            status_code=500,
+            detail="Unable to generate conversation response",
+        ) from None

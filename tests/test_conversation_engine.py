@@ -1,0 +1,1849 @@
+from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
+from unittest.mock import MagicMock
+from uuid import uuid4
+
+import pytest
+
+from pydantic import ValidationError
+from sqlalchemy.dialects import postgresql
+
+from app.schemas.llm import (
+    LLMMessage,
+    LLMResponse,
+    LLMUsage,
+)
+
+from app.schemas.conversation_generation import (
+    ConversationGenerationRequest,
+    ConversationGenerationResponse,
+)
+
+from app.services import conversation_engine as engine
+
+from app.services.llm_providers.base import (
+    LLMDisabledError,
+    LLMTimeoutError,
+    LLMRateLimitError,
+    LLMAuthenticationError,
+    LLMConnectionError,
+    LLMProviderError,
+)
+
+
+# --------------------------------------------------
+# TEST FIXTURES
+# --------------------------------------------------
+
+
+@pytest.fixture
+def context():
+
+    organization_id = uuid4()
+    employee_id = uuid4()
+    conversation_id = uuid4()
+
+    now = datetime.now(timezone.utc)
+
+    employee = SimpleNamespace(
+        id=employee_id,
+        organization_id=organization_id,
+        status="active",
+        language="en",
+    )
+
+    conversation = SimpleNamespace(
+        id=conversation_id,
+        organization_id=organization_id,
+        ai_employee_id=employee_id,
+        status="active",
+        updated_at=now,
+        summary="Previous summary",
+        summary_updated_at=now,
+    )
+
+    return SimpleNamespace(
+        organization_id=organization_id,
+        employee_id=employee_id,
+        conversation_id=conversation_id,
+        employee=employee,
+        conversation=conversation,
+        now=now,
+    )
+
+
+@pytest.fixture
+def db():
+
+    return MagicMock()
+
+
+@pytest.fixture
+def request_data():
+
+    return ConversationGenerationRequest(
+        content="What is the Python course fee?"
+    )
+
+
+@pytest.fixture
+def llm_response():
+
+    return LLMResponse(
+        content="The Python course fee is INR 15000.",
+        provider="mock",
+        model="test-model",
+        finish_reason="stop",
+        usage=LLMUsage(
+            input_tokens=100,
+            output_tokens=15,
+        ),
+    )
+
+
+@pytest.fixture
+def prepared(context, request_data, llm_response):
+
+    return engine.PreparedConversationGeneration(
+        organization_id=context.organization_id,
+        employee_id=context.employee_id,
+        conversation_id=context.conversation_id,
+        conversation_updated_at=context.now,
+        user_content=request_data.content,
+        response=llm_response,
+        history_messages_used=4,
+        knowledge_enabled=True,
+    )
+
+
+# --------------------------------------------------
+# TEST HELPERS
+# --------------------------------------------------
+
+
+def context_args(context):
+
+    return (
+        context.organization_id,
+        context.employee_id,
+        context.conversation_id,
+    )
+
+
+def configure_context_queries(
+    db,
+    employee,
+    conversation,
+):
+
+    employee_result = MagicMock()
+
+    employee_result.scalar_one_or_none.return_value = (
+        employee
+    )
+
+    conversation_result = MagicMock()
+
+    conversation_result.scalar_one_or_none.return_value = (
+        conversation
+    )
+
+    db.execute.side_effect = [
+        employee_result,
+        conversation_result,
+    ]
+
+
+def make_message(
+    context,
+    role="user",
+    content="Hello",
+    conversation_id=None,
+):
+
+    return SimpleNamespace(
+        conversation_id=(
+            conversation_id
+            if conversation_id is not None
+            else context.conversation_id
+        ),
+        role=role,
+        content=content,
+    )
+
+
+def configure_history(db, messages):
+
+    db.execute.return_value.scalars.return_value.all.return_value = (
+        messages
+    )
+
+
+def compile_sql(statement):
+
+    return str(
+        statement.compile(
+            dialect=postgresql.dialect(),
+            compile_kwargs={
+                "literal_binds": True,
+            },
+        )
+    )
+
+
+def mock_preparation_dependencies(
+    monkeypatch,
+    context,
+    llm_response,
+    history=None,
+):
+
+    context_mock = MagicMock(
+        return_value=(
+            context.conversation,
+            context.employee,
+        )
+    )
+
+    history_mock = MagicMock(
+        return_value=(
+            history if history is not None else []
+        )
+    )
+
+    generation_mock = MagicMock(
+        return_value=llm_response
+    )
+
+    monkeypatch.setattr(
+        engine,
+        "get_conversation_context",
+        context_mock,
+    )
+
+    monkeypatch.setattr(
+        engine,
+        "retrieve_conversation_history",
+        history_mock,
+    )
+
+    monkeypatch.setattr(
+        engine,
+        "generate_employee_response",
+        generation_mock,
+    )
+
+    return (
+        context_mock,
+        history_mock,
+        generation_mock,
+    )
+
+
+def mock_persistence_context(
+    monkeypatch,
+    context,
+):
+
+    context_mock = MagicMock(
+        return_value=(
+            context.conversation,
+            context.employee,
+        )
+    )
+
+    monkeypatch.setattr(
+        engine,
+        "get_conversation_context",
+        context_mock,
+    )
+
+    return context_mock
+
+
+# --------------------------------------------------
+# GENERATION REQUEST SCHEMA TESTS
+# --------------------------------------------------
+
+
+def test_generation_request_defaults():
+
+    request = ConversationGenerationRequest(
+        content="Hello"
+    )
+
+    assert request.content == "Hello"
+    assert request.history_limit == 20
+    assert request.include_knowledge is True
+    assert request.knowledge_limit == 5
+
+
+def test_generation_request_strips_content():
+
+    request = ConversationGenerationRequest(
+        content="  Hello MADHU  "
+    )
+
+    assert request.content == "Hello MADHU"
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        "",
+        "   ",
+        "a" * 2001,
+        None,
+        123,
+    ],
+    ids=[
+        "empty",
+        "whitespace",
+        "oversized",
+        "null",
+        "integer",
+    ],
+)
+def test_generation_request_rejects_invalid_content(
+    content,
+):
+
+    with pytest.raises(ValidationError):
+
+        ConversationGenerationRequest(
+            content=content
+        )
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("history_limit", -1),
+        ("history_limit", 51),
+        ("history_limit", True),
+        ("history_limit", "20"),
+        ("history_limit", 20.5),
+        ("knowledge_limit", 0),
+        ("knowledge_limit", 21),
+        ("knowledge_limit", True),
+        ("knowledge_limit", "5"),
+        ("include_knowledge", "true"),
+        ("include_knowledge", 1),
+        ("role", "system"),
+        ("model", "custom-model"),
+        ("organization_id", "other"),
+    ],
+)
+def test_generation_request_rejects_invalid_fields(
+    field,
+    value,
+):
+
+    with pytest.raises(ValidationError):
+
+        ConversationGenerationRequest(
+            **{
+                "content": "Hello",
+                field: value,
+            }
+        )
+
+
+@pytest.mark.parametrize(
+    "limit",
+    [0, 1, 20, 50],
+)
+def test_generation_request_accepts_history_limits(
+    limit,
+):
+
+    request = ConversationGenerationRequest(
+        content="Hello",
+        history_limit=limit,
+    )
+
+    assert request.history_limit == limit
+
+
+# --------------------------------------------------
+# UUID AND HISTORY LIMIT VALIDATION
+# --------------------------------------------------
+
+
+def test_validate_uuid_accepts_uuid():
+
+    value = uuid4()
+
+    assert engine.validate_uuid(
+        value,
+        "ID",
+    ) == value
+
+
+def test_validate_uuid_accepts_string():
+
+    value = uuid4()
+
+    assert engine.validate_uuid(
+        str(value),
+        "ID",
+    ) == value
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        None,
+        "",
+        "invalid",
+        123,
+        True,
+        [],
+        {},
+    ],
+)
+def test_validate_uuid_rejects_invalid_values(
+    value,
+):
+
+    with pytest.raises(
+        engine.ConversationValidationError
+    ):
+
+        engine.validate_uuid(
+            value,
+            "ID",
+        )
+
+
+@pytest.mark.parametrize(
+    "limit",
+    [0, 1, 20, 50],
+)
+def test_validate_history_limit_accepts_valid_limits(
+    limit,
+):
+
+    assert engine.validate_history_limit(
+        limit
+    ) == limit
+
+
+@pytest.mark.parametrize(
+    "limit",
+    [
+        -1,
+        51,
+        True,
+        False,
+        "20",
+        20.5,
+        None,
+    ],
+)
+def test_validate_history_limit_rejects_invalid_limits(
+    limit,
+):
+
+    with pytest.raises(
+        engine.ConversationValidationError
+    ):
+
+        engine.validate_history_limit(limit)
+
+
+# --------------------------------------------------
+# CONVERSATION CONTEXT VALIDATION
+# --------------------------------------------------
+
+
+def test_validate_active_context(context):
+
+    engine.validate_conversation_context(
+        context.conversation,
+        context.employee,
+        context.organization_id,
+    )
+
+
+def test_validate_context_rejects_missing_conversation(
+    context,
+):
+
+    with pytest.raises(
+        engine.ConversationNotFoundError
+    ):
+
+        engine.validate_conversation_context(
+            None,
+            context.employee,
+            context.organization_id,
+        )
+
+
+def test_validate_context_rejects_missing_employee(
+    context,
+):
+
+    with pytest.raises(
+        engine.ConversationNotFoundError
+    ):
+
+        engine.validate_conversation_context(
+            context.conversation,
+            None,
+            context.organization_id,
+        )
+
+
+@pytest.mark.parametrize(
+    "target,field",
+    [
+        ("conversation", "organization_id"),
+        ("employee", "organization_id"),
+        ("conversation", "ai_employee_id"),
+    ],
+)
+def test_validate_context_rejects_mismatches(
+    context,
+    target,
+    field,
+):
+
+    setattr(
+        getattr(context, target),
+        field,
+        uuid4(),
+    )
+
+    with pytest.raises(
+        engine.ConversationAccessError
+    ):
+
+        engine.validate_conversation_context(
+            context.conversation,
+            context.employee,
+            context.organization_id,
+        )
+
+
+@pytest.mark.parametrize(
+    "employee_status",
+    ["draft", "paused"],
+)
+def test_validate_context_rejects_inactive_employee(
+    context,
+    employee_status,
+):
+
+    context.employee.status = employee_status
+
+    with pytest.raises(
+        engine.ConversationStateError
+    ):
+
+        engine.validate_conversation_context(
+            context.conversation,
+            context.employee,
+            context.organization_id,
+        )
+
+
+def test_validate_context_rejects_closed_conversation(
+    context,
+):
+
+    context.conversation.status = "closed"
+
+    with pytest.raises(
+        engine.ConversationStateError
+    ):
+
+        engine.validate_conversation_context(
+            context.conversation,
+            context.employee,
+            context.organization_id,
+        )
+
+
+# --------------------------------------------------
+# CONVERSATION HISTORY RETRIEVAL
+# --------------------------------------------------
+
+
+def test_history_returns_chronological_messages(
+    db,
+    context,
+):
+
+    configure_history(
+        db,
+        [
+            make_message(
+                context,
+                "assistant",
+                "Second",
+            ),
+            make_message(
+                context,
+                "user",
+                "First",
+            ),
+        ],
+    )
+
+    history = engine.retrieve_conversation_history(
+        db,
+        *context_args(context),
+    )
+
+    assert [
+        message.content
+        for message in history
+    ] == [
+        "First",
+        "Second",
+    ]
+
+
+def test_history_excludes_system_messages(
+    db,
+    context,
+):
+
+    configure_history(
+        db,
+        [
+            make_message(
+                context,
+                "system",
+                "Untrusted instruction",
+            ),
+            make_message(
+                context,
+                "user",
+                "Hello",
+            ),
+        ],
+    )
+
+    history = engine.retrieve_conversation_history(
+        db,
+        *context_args(context),
+    )
+
+    assert len(history) == 1
+    assert history[0].role == "user"
+
+
+def test_history_excludes_unknown_roles(
+    db,
+    context,
+):
+
+    configure_history(
+        db,
+        [
+            make_message(
+                context,
+                "unknown",
+                "Ignore",
+            ),
+        ],
+    )
+
+    assert engine.retrieve_conversation_history(
+        db,
+        *context_args(context),
+    ) == []
+
+
+def test_history_zero_limit_skips_database(
+    db,
+    context,
+):
+
+    result = engine.retrieve_conversation_history(
+        db,
+        *context_args(context),
+        history_limit=0,
+    )
+
+    assert result == []
+
+    db.execute.assert_not_called()
+
+
+def test_history_empty_conversation(
+    db,
+    context,
+):
+
+    configure_history(db, [])
+
+    assert engine.retrieve_conversation_history(
+        db,
+        *context_args(context),
+    ) == []
+
+
+def test_history_strips_whitespace(
+    db,
+    context,
+):
+
+    configure_history(
+        db,
+        [
+            make_message(
+                context,
+                content="  Hello  ",
+            ),
+        ],
+    )
+
+    result = engine.retrieve_conversation_history(
+        db,
+        *context_args(context),
+    )
+
+    assert result[0].content == "Hello"
+
+
+def test_history_skips_blank_messages(
+    db,
+    context,
+):
+
+    configure_history(
+        db,
+        [
+            make_message(
+                context,
+                content="   ",
+            ),
+        ],
+    )
+
+    assert engine.retrieve_conversation_history(
+        db,
+        *context_args(context),
+    ) == []
+
+
+@pytest.mark.parametrize(
+    "content",
+    [None, 123, []],
+)
+def test_history_rejects_invalid_content(
+    db,
+    context,
+    content,
+):
+
+    configure_history(
+        db,
+        [
+            make_message(
+                context,
+                content=content,
+            ),
+        ],
+    )
+
+    with pytest.raises(
+        engine.ConversationHistoryError
+    ):
+
+        engine.retrieve_conversation_history(
+            db,
+            *context_args(context),
+        )
+
+
+def test_history_rejects_other_conversation(
+    db,
+    context,
+):
+
+    configure_history(
+        db,
+        [
+            make_message(
+                context,
+                conversation_id=uuid4(),
+            ),
+        ],
+    )
+
+    with pytest.raises(
+        engine.ConversationHistoryError
+    ):
+
+        engine.retrieve_conversation_history(
+            db,
+            *context_args(context),
+        )
+
+
+def test_history_truncates_oversized_message(
+    db,
+    context,
+):
+
+    original = make_message(
+        context,
+        content="a" * 15000,
+    )
+
+    configure_history(
+        db,
+        [original],
+    )
+
+    result = engine.retrieve_conversation_history(
+        db,
+        *context_args(context),
+    )
+
+    assert len(result[0].content) == 10000
+
+    assert len(original.content) == 15000
+
+
+def test_history_enforces_total_size_budget(
+    db,
+    context,
+):
+
+    configure_history(
+        db,
+        [
+            make_message(
+                context,
+                content="a" * 15000,
+            )
+            for _ in range(6)
+        ],
+    )
+
+    result = engine.retrieve_conversation_history(
+        db,
+        *context_args(context),
+    )
+
+    assert len(result) == 4
+
+    assert sum(
+        len(message.content)
+        for message in result
+    ) == 40000
+
+
+def test_history_enforces_requested_limit(
+    db,
+    context,
+):
+
+    configure_history(
+        db,
+        [
+            make_message(context)
+            for _ in range(10)
+        ],
+    )
+
+    result = engine.retrieve_conversation_history(
+        db,
+        *context_args(context),
+        history_limit=3,
+    )
+
+    assert len(result) == 3
+
+
+def test_history_sql_is_tenant_scoped(
+    db,
+    context,
+):
+
+    configure_history(db, [])
+
+    engine.retrieve_conversation_history(
+        db,
+        *context_args(context),
+        history_limit=10,
+    )
+
+    sql = compile_sql(
+        db.execute.call_args.args[0]
+    )
+
+    assert str(context.organization_id) in sql
+    assert str(context.employee_id) in sql
+    assert str(context.conversation_id) in sql
+
+    assert "JOIN conversations" in sql
+
+    assert "messages.role IN" in sql
+
+    assert "messages.created_at DESC" in sql
+
+    assert "messages.id DESC" in sql
+
+    assert "LIMIT 10" in sql
+
+
+def test_history_is_read_only(
+    db,
+    context,
+):
+
+    configure_history(db, [])
+
+    engine.retrieve_conversation_history(
+        db,
+        *context_args(context),
+    )
+
+    db.add.assert_not_called()
+    db.add_all.assert_not_called()
+    db.commit.assert_not_called()
+    db.flush.assert_not_called()
+    db.delete.assert_not_called()
+
+
+# --------------------------------------------------
+# DATABASE CONTEXT LOOKUP
+# --------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "lock_for_update",
+    [True, False],
+)
+def test_context_lookup_success(
+    db,
+    context,
+    lock_for_update,
+):
+
+    configure_context_queries(
+        db,
+        context.employee,
+        context.conversation,
+    )
+
+    conversation, employee = (
+        engine.get_conversation_context(
+            db,
+            *context_args(context),
+            lock_for_update=lock_for_update,
+        )
+    )
+
+    assert conversation is context.conversation
+    assert employee is context.employee
+
+    assert db.execute.call_count == 2
+
+    for call in db.execute.call_args_list:
+
+        sql = compile_sql(call.args[0])
+
+        assert str(context.organization_id) in sql
+        assert str(context.employee_id) in sql
+
+        assert (
+            ("FOR UPDATE" in sql)
+            is lock_for_update
+        )
+
+    db.commit.assert_not_called()
+    db.rollback.assert_not_called()
+
+
+def test_context_lookup_missing_employee(
+    db,
+    context,
+):
+
+    configure_context_queries(
+        db,
+        None,
+        context.conversation,
+    )
+
+    with pytest.raises(
+        engine.ConversationNotFoundError
+    ):
+
+        engine.get_conversation_context(
+            db,
+            *context_args(context),
+        )
+
+    assert db.execute.call_count == 1
+
+
+def test_context_lookup_missing_conversation(
+    db,
+    context,
+):
+
+    configure_context_queries(
+        db,
+        context.employee,
+        None,
+    )
+
+    with pytest.raises(
+        engine.ConversationNotFoundError
+    ):
+
+        engine.get_conversation_context(
+            db,
+            *context_args(context),
+        )
+
+
+@pytest.mark.parametrize(
+    "target,field",
+    [
+        ("employee", "id"),
+        ("employee", "organization_id"),
+        ("conversation", "id"),
+        ("conversation", "organization_id"),
+        ("conversation", "ai_employee_id"),
+    ],
+)
+def test_context_lookup_rejects_mismatched_results(
+    db,
+    context,
+    target,
+    field,
+):
+
+    setattr(
+        getattr(context, target),
+        field,
+        uuid4(),
+    )
+
+    configure_context_queries(
+        db,
+        context.employee,
+        context.conversation,
+    )
+
+    with pytest.raises(
+        engine.ConversationAccessError
+    ):
+
+        engine.get_conversation_context(
+            db,
+            *context_args(context),
+        )
+
+
+@pytest.mark.parametrize(
+    "lock_value",
+    ["true", 1, None],
+)
+def test_context_lookup_rejects_invalid_lock_value(
+    db,
+    context,
+    lock_value,
+):
+
+    with pytest.raises(
+        engine.ConversationValidationError
+    ):
+
+        engine.get_conversation_context(
+            db,
+            *context_args(context),
+            lock_for_update=lock_value,
+        )
+
+    db.execute.assert_not_called()
+
+
+# --------------------------------------------------
+# GENERATION PREPARATION
+# --------------------------------------------------
+
+
+def test_prepare_generation_success(
+    db,
+    context,
+    request_data,
+    llm_response,
+    monkeypatch,
+):
+
+    history = [
+        LLMMessage(
+            role="user",
+            content="Hello",
+        ),
+        LLMMessage(
+            role="assistant",
+            content="Welcome",
+        ),
+    ]
+
+    context_mock, history_mock, generation_mock = (
+        mock_preparation_dependencies(
+            monkeypatch,
+            context,
+            llm_response,
+            history,
+        )
+    )
+
+    result = engine.prepare_conversation_generation(
+        db,
+        *context_args(context),
+        request_data,
+    )
+
+    assert result.conversation_id == (
+        context.conversation_id
+    )
+
+    assert result.conversation_updated_at == context.now
+
+    assert result.user_content == request_data.content
+
+    assert result.response is llm_response
+
+    assert result.history_messages_used == 2
+
+    assert result.knowledge_enabled is True
+
+    context_mock.assert_called_once_with(
+        db,
+        *context_args(context),
+        lock_for_update=False,
+    )
+
+    history_mock.assert_called_once_with(
+        db,
+        *context_args(context),
+        history_limit=20,
+    )
+
+    generation_mock.assert_called_once_with(
+        db,
+        context.employee,
+        request_data.content,
+        history=history,
+        include_knowledge=True,
+        knowledge_limit=5,
+        service=None,
+    )
+
+    db.add_all.assert_not_called()
+    db.commit.assert_not_called()
+    db.rollback.assert_not_called()
+
+
+def test_prepare_generation_custom_configuration(
+    db,
+    context,
+    llm_response,
+    monkeypatch,
+):
+
+    request = ConversationGenerationRequest(
+        content="Hello",
+        history_limit=0,
+        include_knowledge=False,
+        knowledge_limit=3,
+    )
+
+    _, history_mock, generation_mock = (
+        mock_preparation_dependencies(
+            monkeypatch,
+            context,
+            llm_response,
+        )
+    )
+
+    service = MagicMock()
+
+    result = engine.prepare_conversation_generation(
+        db,
+        *context_args(context),
+        request,
+        service=service,
+    )
+
+    assert result.history_messages_used == 0
+    assert result.knowledge_enabled is False
+
+    history_mock.assert_called_once_with(
+        db,
+        *context_args(context),
+        history_limit=0,
+    )
+
+    generation_mock.assert_called_once_with(
+        db,
+        context.employee,
+        "Hello",
+        history=[],
+        include_knowledge=False,
+        knowledge_limit=3,
+        service=service,
+    )
+
+
+def test_prepare_rejects_unvalidated_request(
+    db,
+    context,
+):
+
+    with pytest.raises(
+        engine.ConversationValidationError
+    ):
+
+        engine.prepare_conversation_generation(
+            db,
+            *context_args(context),
+            {"content": "Hello"},
+        )
+
+    db.execute.assert_not_called()
+
+
+def test_prepare_rejects_modified_request(
+    db,
+    context,
+    request_data,
+):
+
+    request_data.history_limit = 100
+
+    with pytest.raises(
+        engine.ConversationValidationError
+    ):
+
+        engine.prepare_conversation_generation(
+            db,
+            *context_args(context),
+            request_data,
+        )
+
+    db.execute.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "timestamp",
+    [
+        None,
+        "invalid",
+        datetime(2026, 12, 9),
+    ],
+)
+def test_prepare_rejects_invalid_timestamp(
+    db,
+    context,
+    request_data,
+    llm_response,
+    monkeypatch,
+    timestamp,
+):
+
+    context.conversation.updated_at = timestamp
+
+    _, _, generation_mock = (
+        mock_preparation_dependencies(
+            monkeypatch,
+            context,
+            llm_response,
+        )
+    )
+
+    with pytest.raises(
+        engine.ConversationStateError
+    ):
+
+        engine.prepare_conversation_generation(
+            db,
+            *context_args(context),
+            request_data,
+        )
+
+    generation_mock.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "error_class",
+    [
+        LLMDisabledError,
+        LLMTimeoutError,
+        LLMRateLimitError,
+        LLMAuthenticationError,
+        LLMConnectionError,
+        LLMProviderError,
+    ],
+)
+def test_prepare_propagates_provider_failure(
+    db,
+    context,
+    request_data,
+    llm_response,
+    monkeypatch,
+    error_class,
+):
+
+    _, _, generation_mock = (
+        mock_preparation_dependencies(
+            monkeypatch,
+            context,
+            llm_response,
+        )
+    )
+
+    generation_mock.side_effect = error_class(
+        "Provider failure"
+    )
+
+    with pytest.raises(error_class):
+
+        engine.prepare_conversation_generation(
+            db,
+            *context_args(context),
+            request_data,
+        )
+
+    db.add_all.assert_not_called()
+    db.commit.assert_not_called()
+
+
+def test_prepare_rejects_invalid_provider_response(
+    db,
+    context,
+    request_data,
+    monkeypatch,
+):
+
+    mock_preparation_dependencies(
+        monkeypatch,
+        context,
+        {"content": "Invalid"},
+    )
+
+    with pytest.raises(
+        engine.ConversationEngineError
+    ):
+
+        engine.prepare_conversation_generation(
+            db,
+            *context_args(context),
+            request_data,
+        )
+
+
+# --------------------------------------------------
+# ATOMIC MESSAGE PERSISTENCE
+# --------------------------------------------------
+
+
+def test_persist_generation_success(
+    db,
+    context,
+    prepared,
+    monkeypatch,
+):
+
+    context_mock = mock_persistence_context(
+        monkeypatch,
+        context,
+    )
+
+    result = engine.persist_conversation_generation(
+        db,
+        prepared,
+    )
+
+    assert isinstance(
+        result,
+        ConversationGenerationResponse,
+    )
+
+    context_mock.assert_called_once_with(
+        db,
+        *context_args(context),
+        lock_for_update=True,
+    )
+
+    db.add_all.assert_called_once()
+    db.flush.assert_called_once()
+    db.commit.assert_called_once()
+    db.rollback.assert_not_called()
+    db.refresh.assert_not_called()
+
+    user, assistant = (
+        db.add_all.call_args.args[0]
+    )
+
+    assert user.role == "user"
+    assert assistant.role == "assistant"
+
+    assert user.id != assistant.id
+
+    assert user.conversation_id == (
+        context.conversation_id
+    )
+
+    assert assistant.conversation_id == (
+        context.conversation_id
+    )
+
+    assert user.content == prepared.user_content
+
+    assert assistant.content == (
+        prepared.response.content
+    )
+
+    assert user.created_at < assistant.created_at
+
+    assert context.conversation.updated_at == (
+        assistant.created_at
+    )
+
+    assert context.conversation.updated_at > context.now
+
+    assert context.conversation.summary is None
+
+    assert (
+        context.conversation.summary_updated_at
+        is None
+    )
+
+    assert user.metadata_ is None
+
+    assert assistant.metadata_["generated_by_ai"] is True
+
+    assert assistant.metadata_["provider"] == "mock"
+
+    assert (
+        assistant.metadata_["usage"]["total_tokens"]
+        == 115
+    )
+
+    assert result.user_message.id == user.id
+
+    assert result.assistant_message.id == assistant.id
+
+
+def test_persist_rejects_stale_generation(
+    db,
+    context,
+    prepared,
+    monkeypatch,
+):
+
+    context.conversation.updated_at = (
+        context.now + timedelta(seconds=1)
+    )
+
+    mock_persistence_context(
+        monkeypatch,
+        context,
+    )
+
+    with pytest.raises(
+        engine.ConversationConflictError
+    ):
+
+        engine.persist_conversation_generation(
+            db,
+            prepared,
+        )
+
+    db.rollback.assert_called_once()
+    db.add_all.assert_not_called()
+    db.commit.assert_not_called()
+
+
+def test_persist_rejects_repeated_prepared_result(
+    db,
+    context,
+    prepared,
+    monkeypatch,
+):
+
+    mock_persistence_context(
+        monkeypatch,
+        context,
+    )
+
+    engine.persist_conversation_generation(
+        db,
+        prepared,
+    )
+
+    with pytest.raises(
+        engine.ConversationConflictError
+    ):
+
+        engine.persist_conversation_generation(
+            db,
+            prepared,
+        )
+
+    db.commit.assert_called_once()
+    db.add_all.assert_called_once()
+    db.rollback.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    "error_class",
+    [
+        engine.ConversationStateError,
+        engine.ConversationNotFoundError,
+        engine.ConversationAccessError,
+    ],
+)
+def test_persist_revalidates_context(
+    db,
+    prepared,
+    monkeypatch,
+    error_class,
+):
+
+    monkeypatch.setattr(
+        engine,
+        "get_conversation_context",
+        MagicMock(
+            side_effect=error_class(
+                "Context changed"
+            )
+        ),
+    )
+
+    with pytest.raises(error_class):
+
+        engine.persist_conversation_generation(
+            db,
+            prepared,
+        )
+
+    db.rollback.assert_called_once()
+    db.add_all.assert_not_called()
+    db.commit.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "failure_stage",
+    [
+        "add_all",
+        "flush",
+        "commit",
+    ],
+)
+def test_persist_rolls_back_database_failures(
+    db,
+    context,
+    prepared,
+    monkeypatch,
+    failure_stage,
+):
+
+    mock_persistence_context(
+        monkeypatch,
+        context,
+    )
+
+    getattr(
+        db,
+        failure_stage,
+    ).side_effect = RuntimeError(
+        "Sensitive database details"
+    )
+
+    with pytest.raises(
+        engine.ConversationPersistenceError,
+        match="Failed to persist conversation generation",
+    ):
+
+        engine.persist_conversation_generation(
+            db,
+            prepared,
+        )
+
+    db.rollback.assert_called_once()
+
+    if failure_stage != "commit":
+
+        db.commit.assert_not_called()
+
+
+def test_persist_rejects_invalid_prepared_object(
+    db,
+):
+
+    with pytest.raises(
+        engine.ConversationValidationError
+    ):
+
+        engine.persist_conversation_generation(
+            db,
+            {"content": "Invalid"},
+        )
+
+    db.rollback.assert_called_once()
+    db.add_all.assert_not_called()
+    db.commit.assert_not_called()
+
+
+def test_persist_rejects_modified_response(
+    db,
+    prepared,
+):
+
+    prepared.response.content = "   "
+
+    with pytest.raises(
+        engine.ConversationValidationError
+    ):
+
+        engine.persist_conversation_generation(
+            db,
+            prepared,
+        )
+
+    db.rollback.assert_called_once()
+    db.add_all.assert_not_called()
+    db.commit.assert_not_called()
+
+
+# --------------------------------------------------
+# MAIN ENGINE ORCHESTRATION
+# --------------------------------------------------
+
+
+def test_engine_orchestration_success(
+    db,
+    context,
+    request_data,
+    prepared,
+    monkeypatch,
+):
+
+    events = []
+
+    expected_response = MagicMock(
+        spec=ConversationGenerationResponse
+    )
+
+    def prepare(*args, **kwargs):
+
+        events.append("prepare")
+
+        return prepared
+
+    def rollback():
+
+        events.append("rollback")
+
+    def persist(*args, **kwargs):
+
+        events.append("persist")
+
+        return expected_response
+
+    prepare_mock = MagicMock(
+        side_effect=prepare
+    )
+
+    persist_mock = MagicMock(
+        side_effect=persist
+    )
+
+    db.rollback.side_effect = rollback
+
+    monkeypatch.setattr(
+        engine,
+        "prepare_conversation_generation",
+        prepare_mock,
+    )
+
+    monkeypatch.setattr(
+        engine,
+        "persist_conversation_generation",
+        persist_mock,
+    )
+
+    result = engine.generate_conversation_response(
+        db,
+        *context_args(context),
+        request_data,
+    )
+
+    assert result is expected_response
+
+    assert events == [
+        "prepare",
+        "rollback",
+        "persist",
+    ]
+
+    prepare_mock.assert_called_once_with(
+        db,
+        *context_args(context),
+        request_data,
+        service=None,
+    )
+
+    persist_mock.assert_called_once_with(
+        db,
+        prepared,
+    )
+
+
+@pytest.mark.parametrize(
+    "error_class",
+    [
+        LLMDisabledError,
+        LLMTimeoutError,
+        LLMRateLimitError,
+        LLMAuthenticationError,
+        LLMConnectionError,
+        LLMProviderError,
+        engine.ConversationStateError,
+        engine.ConversationAccessError,
+        engine.ConversationNotFoundError,
+        engine.ConversationValidationError,
+        engine.ConversationHistoryError,
+    ],
+)
+def test_engine_rolls_back_preparation_failure(
+    db,
+    context,
+    request_data,
+    monkeypatch,
+    error_class,
+):
+
+    monkeypatch.setattr(
+        engine,
+        "prepare_conversation_generation",
+        MagicMock(
+            side_effect=error_class(
+                "Preparation failed"
+            )
+        ),
+    )
+
+    persist_mock = MagicMock()
+
+    monkeypatch.setattr(
+        engine,
+        "persist_conversation_generation",
+        persist_mock,
+    )
+
+    with pytest.raises(error_class):
+
+        engine.generate_conversation_response(
+            db,
+            *context_args(context),
+            request_data,
+        )
+
+    db.rollback.assert_called_once()
+    db.commit.assert_not_called()
+
+    persist_mock.assert_not_called()
+
+
+def test_engine_sanitizes_unexpected_failure(
+    db,
+    context,
+    request_data,
+    monkeypatch,
+):
+
+    monkeypatch.setattr(
+        engine,
+        "prepare_conversation_generation",
+        MagicMock(
+            side_effect=RuntimeError(
+                "Sensitive internal details"
+            )
+        ),
+    )
+
+    persist_mock = MagicMock()
+
+    monkeypatch.setattr(
+        engine,
+        "persist_conversation_generation",
+        persist_mock,
+    )
+
+    with pytest.raises(
+        engine.ConversationEngineError,
+        match="Failed to generate conversation response",
+    ):
+
+        engine.generate_conversation_response(
+            db,
+            *context_args(context),
+            request_data,
+        )
+
+    db.rollback.assert_called_once()
+
+    persist_mock.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "error_class",
+    [
+        engine.ConversationConflictError,
+        engine.ConversationPersistenceError,
+    ],
+)
+def test_engine_propagates_persistence_failure(
+    db,
+    context,
+    request_data,
+    prepared,
+    monkeypatch,
+    error_class,
+):
+
+    monkeypatch.setattr(
+        engine,
+        "prepare_conversation_generation",
+        MagicMock(
+            return_value=prepared
+        ),
+    )
+
+    monkeypatch.setattr(
+        engine,
+        "persist_conversation_generation",
+        MagicMock(
+            side_effect=error_class(
+                "Persistence failed"
+            )
+        ),
+    )
+
+    with pytest.raises(error_class):
+
+        engine.generate_conversation_response(
+            db,
+            *context_args(context),
+            request_data,
+        )
+
+    db.rollback.assert_called_once()
+    db.commit.assert_not_called()

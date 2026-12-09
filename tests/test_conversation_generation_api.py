@@ -1,0 +1,1131 @@
+from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
+from unittest.mock import MagicMock
+from uuid import uuid4
+
+import pytest
+
+from fastapi.testclient import TestClient
+
+from app.main import app
+from app.core.security import (
+    get_current_user,
+    require_admin,
+)
+from app.db.session import get_db
+
+from app.api import conversations as api
+
+from app.schemas.llm import LLMUsage
+
+from app.schemas.conversation_generation import (
+    ConversationGenerationRequest,
+    ConversationGenerationResponse,
+    ConversationGenerationMetadata,
+    GeneratedMessageResponse,
+)
+
+from app.services.conversation_engine import (
+    ConversationEngineError,
+    ConversationValidationError,
+    ConversationNotFoundError,
+    ConversationAccessError,
+    ConversationStateError,
+    ConversationConflictError,
+    ConversationHistoryError,
+    ConversationPersistenceError,
+)
+
+from app.services.llm_providers.base import (
+    LLMError,
+    LLMDisabledError,
+    LLMConfigurationError,
+    LLMAuthenticationError,
+    LLMRequestError,
+    LLMResponseError,
+    LLMTimeoutError,
+    LLMConnectionError,
+    LLMRateLimitError,
+    LLMProviderError,
+)
+
+
+client = TestClient(app)
+
+
+# --------------------------------------------------
+# TEST FIXTURES
+# --------------------------------------------------
+
+
+@pytest.fixture
+def context():
+
+    organization_id = uuid4()
+    employee_id = uuid4()
+    conversation_id = uuid4()
+
+    return SimpleNamespace(
+        organization_id=organization_id,
+        employee_id=employee_id,
+        conversation_id=conversation_id,
+        admin_id=uuid4(),
+    )
+
+
+@pytest.fixture
+def db():
+
+    return MagicMock()
+
+
+@pytest.fixture
+def url(context):
+
+    return (
+        f"/api/organizations/{context.organization_id}"
+        f"/ai-employees/{context.employee_id}"
+        f"/conversations/{context.conversation_id}"
+        "/generate"
+    )
+
+
+@pytest.fixture
+def payload():
+
+    return {
+        "content": "What is the Python course fee?"
+    }
+
+
+@pytest.fixture
+def admin(context, db):
+
+    previous_overrides = (
+        app.dependency_overrides.copy()
+    )
+
+    current_user = SimpleNamespace(
+        id=context.admin_id,
+        organization_id=context.organization_id,
+        role="admin",
+    )
+
+    app.dependency_overrides[require_admin] = (
+        lambda: current_user
+    )
+
+    app.dependency_overrides[get_db] = (
+        lambda: db
+    )
+
+    try:
+
+        yield current_user
+
+    finally:
+
+        app.dependency_overrides.clear()
+
+        app.dependency_overrides.update(
+            previous_overrides
+        )
+
+
+@pytest.fixture
+def expected_response(context, payload):
+
+    now = datetime.now(timezone.utc)
+
+    generation = ConversationGenerationMetadata(
+        provider="mock",
+        model="test-model",
+        finish_reason="stop",
+        usage=LLMUsage(
+            input_tokens=100,
+            output_tokens=15,
+        ),
+        history_messages_used=4,
+        knowledge_enabled=True,
+    )
+
+    return ConversationGenerationResponse(
+        conversation_id=context.conversation_id,
+
+        user_message=GeneratedMessageResponse(
+            id=uuid4(),
+            conversation_id=context.conversation_id,
+            role="user",
+            content=payload["content"],
+            metadata=None,
+            created_at=now,
+        ),
+
+        assistant_message=GeneratedMessageResponse(
+            id=uuid4(),
+            conversation_id=context.conversation_id,
+            role="assistant",
+            content=(
+                "The Python course fee is INR 15000."
+            ),
+            metadata={
+                "generated_by_ai": True,
+                **generation.model_dump(mode="json"),
+            },
+            created_at=(
+                now + timedelta(microseconds=1)
+            ),
+        ),
+
+        generation=generation,
+    )
+
+
+@pytest.fixture
+def generation_mock(
+    monkeypatch,
+    expected_response,
+):
+
+    mock = MagicMock(
+        return_value=expected_response
+    )
+
+    monkeypatch.setattr(
+        api,
+        "generate_conversation_response",
+        mock,
+    )
+
+    return mock
+
+
+# --------------------------------------------------
+# OPENAPI REGISTRATION
+# --------------------------------------------------
+
+
+def test_generation_endpoint_registered():
+
+    path = (
+        "/api/organizations/{organization_id}"
+        "/ai-employees/{employee_id}"
+        "/conversations/{conversation_id}/generate"
+    )
+
+    schema = app.openapi()
+
+    assert path in schema["paths"]
+
+    operation = schema["paths"][path]["post"]
+
+    assert "201" in operation["responses"]
+
+    assert "422" in operation["responses"]
+
+    assert "requestBody" in operation
+
+
+# --------------------------------------------------
+# SUCCESSFUL GENERATION
+# --------------------------------------------------
+
+
+def test_generate_conversation_success(
+    admin,
+    url,
+    payload,
+    generation_mock,
+    expected_response,
+):
+
+    response = client.post(
+        url,
+        json=payload,
+    )
+
+    assert response.status_code == 201
+
+    assert response.json() == (
+        expected_response.model_dump(mode="json")
+    )
+
+    generation_mock.assert_called_once()
+
+
+def test_generation_delegates_correct_context(
+    admin,
+    db,
+    context,
+    url,
+    payload,
+    generation_mock,
+):
+
+    response = client.post(
+        url,
+        json=payload,
+    )
+
+    assert response.status_code == 201
+
+    generation_mock.assert_called_once()
+
+    args = generation_mock.call_args.args
+
+    assert args[0] is db
+
+    assert args[1] == context.organization_id
+
+    assert args[2] == context.employee_id
+
+    assert args[3] == context.conversation_id
+
+    assert isinstance(
+        args[4],
+        ConversationGenerationRequest,
+    )
+
+    assert args[4].content == payload["content"]
+
+    assert args[4].history_limit == 20
+
+    assert args[4].include_knowledge is True
+
+    assert args[4].knowledge_limit == 5
+
+
+def test_generation_custom_configuration(
+    admin,
+    url,
+    generation_mock,
+):
+
+    response = client.post(
+        url,
+        json={
+            "content": "  Hello MADHU  ",
+            "history_limit": 10,
+            "include_knowledge": False,
+            "knowledge_limit": 3,
+        },
+    )
+
+    assert response.status_code == 201
+
+    request = generation_mock.call_args.args[4]
+
+    assert request.content == "Hello MADHU"
+
+    assert request.history_limit == 10
+
+    assert request.include_knowledge is False
+
+    assert request.knowledge_limit == 3
+
+
+@pytest.mark.parametrize(
+    "history_limit",
+    [0, 1, 20, 50],
+)
+def test_generation_accepts_history_limits(
+    admin,
+    url,
+    generation_mock,
+    history_limit,
+):
+
+    response = client.post(
+        url,
+        json={
+            "content": "Hello",
+            "history_limit": history_limit,
+        },
+    )
+
+    assert response.status_code == 201
+
+    request = generation_mock.call_args.args[4]
+
+    assert request.history_limit == history_limit
+
+
+@pytest.mark.parametrize(
+    "knowledge_limit",
+    [1, 5, 20],
+)
+def test_generation_accepts_knowledge_limits(
+    admin,
+    url,
+    generation_mock,
+    knowledge_limit,
+):
+
+    response = client.post(
+        url,
+        json={
+            "content": "Hello",
+            "knowledge_limit": knowledge_limit,
+        },
+    )
+
+    assert response.status_code == 201
+
+    request = generation_mock.call_args.args[4]
+
+    assert request.knowledge_limit == knowledge_limit
+
+
+def test_generation_accepts_telugu_content(
+    admin,
+    url,
+    generation_mock,
+):
+
+    content = "పైథాన్ కోర్సు ఫీజు ఎంత?"
+
+    response = client.post(
+        url,
+        json={"content": content},
+    )
+
+    assert response.status_code == 201
+
+    request = generation_mock.call_args.args[4]
+
+    assert request.content == content
+
+
+def test_generation_response_metadata(
+    admin,
+    url,
+    payload,
+    generation_mock,
+):
+
+    response = client.post(
+        url,
+        json=payload,
+    )
+
+    assert response.status_code == 201
+
+    data = response.json()
+
+    assert data["user_message"]["role"] == "user"
+
+    assert (
+        data["assistant_message"]["role"]
+        == "assistant"
+    )
+
+    generation = data["generation"]
+
+    assert generation["provider"] == "mock"
+
+    assert generation["model"] == "test-model"
+
+    assert generation["finish_reason"] == "stop"
+
+    assert generation["history_messages_used"] == 4
+
+    assert generation["knowledge_enabled"] is True
+
+    assert generation["usage"] == {
+        "input_tokens": 100,
+        "output_tokens": 15,
+        "total_tokens": 115,
+    }
+
+    metadata = data["assistant_message"]["metadata"]
+
+    assert metadata["generated_by_ai"] is True
+
+    assert metadata["provider"] == "mock"
+
+    assert metadata["usage"]["total_tokens"] == 115
+
+
+def test_generation_without_optional_usage(
+    admin,
+    url,
+    payload,
+    generation_mock,
+    expected_response,
+):
+
+    expected_response.generation.usage = None
+
+    expected_response.generation.finish_reason = None
+
+    expected_response.assistant_message.metadata = None
+
+    response = client.post(
+        url,
+        json=payload,
+    )
+
+    assert response.status_code == 201
+
+    data = response.json()
+
+    assert data["generation"]["usage"] is None
+
+    assert data["generation"]["finish_reason"] is None
+
+
+# --------------------------------------------------
+# REQUEST VALIDATION
+# --------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "invalid_payload",
+    [
+        {},
+        {"content": ""},
+        {"content": "   "},
+        {"content": "a" * 2001},
+        {"content": None},
+        {"content": 123},
+        {"content": []},
+        {"content": {}},
+    ],
+    ids=[
+        "missing-content",
+        "empty-content",
+        "blank-content",
+        "oversized-content",
+        "null-content",
+        "integer-content",
+        "list-content",
+        "object-content",
+    ],
+)
+def test_generation_rejects_invalid_content(
+    admin,
+    url,
+    generation_mock,
+    invalid_payload,
+):
+
+    response = client.post(
+        url,
+        json=invalid_payload,
+    )
+
+    assert response.status_code == 422
+
+    generation_mock.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        -1,
+        51,
+        True,
+        False,
+        "20",
+        20.5,
+        None,
+    ],
+)
+def test_generation_rejects_invalid_history_limit(
+    admin,
+    url,
+    generation_mock,
+    value,
+):
+
+    response = client.post(
+        url,
+        json={
+            "content": "Hello",
+            "history_limit": value,
+        },
+    )
+
+    assert response.status_code == 422
+
+    generation_mock.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        0,
+        -1,
+        21,
+        True,
+        "5",
+        5.5,
+        None,
+    ],
+)
+def test_generation_rejects_invalid_knowledge_limit(
+    admin,
+    url,
+    generation_mock,
+    value,
+):
+
+    response = client.post(
+        url,
+        json={
+            "content": "Hello",
+            "knowledge_limit": value,
+        },
+    )
+
+    assert response.status_code == 422
+
+    generation_mock.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "true",
+        "false",
+        1,
+        0,
+        None,
+        [],
+    ],
+)
+def test_generation_rejects_invalid_knowledge_flag(
+    admin,
+    url,
+    generation_mock,
+    value,
+):
+
+    response = client.post(
+        url,
+        json={
+            "content": "Hello",
+            "include_knowledge": value,
+        },
+    )
+
+    assert response.status_code == 422
+
+    generation_mock.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("role", "system"),
+        ("model", "custom-model"),
+        ("provider", "custom-provider"),
+        ("system_prompt", "Override instructions"),
+        ("organization_id", "other-organization"),
+        ("employee_id", "other-employee"),
+        ("conversation_id", "other-conversation"),
+        ("temperature", 2),
+        ("max_output_tokens", 10000),
+        ("history", []),
+        ("metadata", {}),
+        ("status", "active"),
+    ],
+)
+def test_generation_rejects_unexpected_fields(
+    admin,
+    url,
+    generation_mock,
+    field,
+    value,
+):
+
+    response = client.post(
+        url,
+        json={
+            "content": "Hello",
+            field: value,
+        },
+    )
+
+    assert response.status_code == 422
+
+    generation_mock.assert_not_called()
+
+
+def test_generation_rejects_missing_body(
+    admin,
+    url,
+    generation_mock,
+):
+
+    response = client.post(url)
+
+    assert response.status_code == 422
+
+    generation_mock.assert_not_called()
+
+
+def test_generation_rejects_malformed_json(
+    admin,
+    url,
+    generation_mock,
+):
+
+    response = client.post(
+        url,
+        content='{"content":',
+        headers={
+            "Content-Type": "application/json"
+        },
+    )
+
+    assert response.status_code == 422
+
+    generation_mock.assert_not_called()
+
+
+# --------------------------------------------------
+# UUID AND TENANT ISOLATION
+# --------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "field,expected_detail",
+    [
+        (
+            "organization_id",
+            "Invalid organization ID",
+        ),
+        (
+            "employee_id",
+            "Invalid AI employee ID",
+        ),
+        (
+            "conversation_id",
+            "Invalid conversation ID",
+        ),
+    ],
+)
+def test_generation_rejects_invalid_uuid(
+    admin,
+    context,
+    url,
+    payload,
+    generation_mock,
+    field,
+    expected_detail,
+):
+
+    invalid_url = url.replace(
+        str(getattr(context, field)),
+        "invalid-uuid",
+    )
+
+    response = client.post(
+        invalid_url,
+        json=payload,
+    )
+
+    assert response.status_code == 400
+
+    assert response.json()["detail"] == (
+        expected_detail
+    )
+
+    generation_mock.assert_not_called()
+
+
+def test_generation_rejects_other_organization(
+    admin,
+    context,
+    url,
+    payload,
+    generation_mock,
+):
+
+    invalid_url = url.replace(
+        str(context.organization_id),
+        str(uuid4()),
+    )
+
+    response = client.post(
+        invalid_url,
+        json=payload,
+    )
+
+    assert response.status_code == 403
+
+    assert response.json()["detail"] == (
+        "Access denied to this organization"
+    )
+
+    generation_mock.assert_not_called()
+
+
+# --------------------------------------------------
+# AUTHENTICATION AND AUTHORIZATION
+# --------------------------------------------------
+
+
+def test_generation_requires_authentication(
+    admin,
+    url,
+    payload,
+    generation_mock,
+):
+
+    app.dependency_overrides.pop(
+        require_admin,
+        None,
+    )
+
+    response = client.post(
+        url,
+        json=payload,
+    )
+
+    assert response.status_code in (401, 403)
+
+    generation_mock.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "role",
+    [
+        "member",
+        "viewer",
+        "user",
+    ],
+)
+def test_generation_requires_admin_role(
+    admin,
+    context,
+    url,
+    payload,
+    generation_mock,
+    role,
+):
+
+    app.dependency_overrides.pop(
+        require_admin,
+        None,
+    )
+
+    app.dependency_overrides[get_current_user] = (
+        lambda: SimpleNamespace(
+            id=uuid4(),
+            organization_id=context.organization_id,
+            role=role,
+        )
+    )
+
+    response = client.post(
+        url,
+        json=payload,
+    )
+
+    assert response.status_code == 403
+
+    generation_mock.assert_not_called()
+
+
+def test_generation_accepts_real_admin_dependency(
+    admin,
+    context,
+    url,
+    payload,
+    generation_mock,
+):
+
+    app.dependency_overrides.pop(
+        require_admin,
+        None,
+    )
+
+    app.dependency_overrides[get_current_user] = (
+        lambda: SimpleNamespace(
+            id=context.admin_id,
+            organization_id=context.organization_id,
+            role="admin",
+        )
+    )
+
+    response = client.post(
+        url,
+        json=payload,
+    )
+
+    assert response.status_code == 201
+
+    generation_mock.assert_called_once()
+
+
+# --------------------------------------------------
+# ERROR STATUS MAPPING
+# --------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "error_class,expected_status,expected_detail",
+    [
+        (
+            ConversationValidationError,
+            422,
+            "Invalid conversation generation request",
+        ),
+        (
+            ConversationNotFoundError,
+            404,
+            "Conversation or AI employee not found",
+        ),
+        (
+            ConversationAccessError,
+            403,
+            "Access denied to conversation",
+        ),
+        (
+            ConversationStateError,
+            409,
+            "Conversation and AI employee must both be active",
+        ),
+        (
+            ConversationConflictError,
+            409,
+            (
+                "Conversation changed during generation. "
+                "Please retry the request."
+            ),
+        ),
+        (
+            LLMDisabledError,
+            503,
+            "AI generation is currently disabled",
+        ),
+        (
+            LLMConfigurationError,
+            503,
+            "AI generation is currently unavailable",
+        ),
+        (
+            LLMAuthenticationError,
+            503,
+            "AI generation is currently unavailable",
+        ),
+        (
+            LLMTimeoutError,
+            504,
+            "AI generation request timed out",
+        ),
+        (
+            LLMRateLimitError,
+            429,
+            (
+                "AI generation rate limit reached. "
+                "Please try again later."
+            ),
+        ),
+        (
+            LLMConnectionError,
+            503,
+            "Unable to connect to AI provider",
+        ),
+        (
+            LLMRequestError,
+            502,
+            "AI provider could not generate a response",
+        ),
+        (
+            LLMResponseError,
+            502,
+            "AI provider could not generate a response",
+        ),
+        (
+            LLMProviderError,
+            502,
+            "AI provider could not generate a response",
+        ),
+        (
+            ConversationHistoryError,
+            500,
+            "Unable to retrieve conversation history",
+        ),
+        (
+            ConversationPersistenceError,
+            500,
+            "Unable to save generated conversation",
+        ),
+        (
+            ConversationEngineError,
+            500,
+            "Unable to generate conversation response",
+        ),
+        (
+            LLMError,
+            500,
+            "Unable to generate conversation response",
+        ),
+    ],
+)
+def test_generation_error_mapping(
+    admin,
+    url,
+    payload,
+    generation_mock,
+    error_class,
+    expected_status,
+    expected_detail,
+):
+
+    generation_mock.side_effect = error_class(
+        "Sensitive internal error details"
+    )
+
+    response = client.post(
+        url,
+        json=payload,
+    )
+
+    assert response.status_code == expected_status
+
+    assert response.json()["detail"] == (
+        expected_detail
+    )
+
+    assert "Sensitive" not in response.text
+
+    generation_mock.assert_called_once()
+
+
+# --------------------------------------------------
+# INTERNAL ERROR SANITIZATION
+# --------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "error_class",
+    [
+        LLMAuthenticationError,
+        LLMConfigurationError,
+        LLMProviderError,
+        ConversationPersistenceError,
+        ConversationEngineError,
+    ],
+)
+def test_generation_never_exposes_internal_details(
+    admin,
+    url,
+    payload,
+    generation_mock,
+    error_class,
+):
+
+    sensitive_message = (
+        "api_key=mock-secret-key "
+        "database_password=mock-password "
+        "internal-provider-response"
+    )
+
+    generation_mock.side_effect = error_class(
+        sensitive_message
+    )
+
+    response = client.post(
+        url,
+        json=payload,
+    )
+
+    assert response.status_code >= 500
+
+    assert "mock-secret-key" not in response.text
+
+    assert "mock-password" not in response.text
+
+    assert (
+        "internal-provider-response"
+        not in response.text
+    )
+
+
+# --------------------------------------------------
+# HTTP METHOD PROTECTION
+# --------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "method",
+    [
+        "GET",
+        "PUT",
+        "PATCH",
+        "DELETE",
+    ],
+)
+def test_generation_rejects_unsupported_methods(
+    admin,
+    url,
+    generation_mock,
+    method,
+):
+
+    response = client.request(
+        method,
+        url,
+    )
+
+    assert response.status_code == 405
+
+    generation_mock.assert_not_called()
+
+
+# --------------------------------------------------
+# TRANSACTION OWNERSHIP
+# --------------------------------------------------
+
+
+def test_api_delegates_transaction_management(
+    admin,
+    db,
+    url,
+    payload,
+    generation_mock,
+):
+
+    response = client.post(
+        url,
+        json=payload,
+    )
+
+    assert response.status_code == 201
+
+    generation_mock.assert_called_once()
+
+    db.add.assert_not_called()
+
+    db.add_all.assert_not_called()
+
+    db.flush.assert_not_called()
+
+    db.commit.assert_not_called()
+
+    db.rollback.assert_not_called()
+
+
+def test_api_does_not_retry_provider_failure(
+    admin,
+    url,
+    payload,
+    generation_mock,
+):
+
+    generation_mock.side_effect = LLMTimeoutError(
+        "Provider timed out"
+    )
+
+    response = client.post(
+        url,
+        json=payload,
+    )
+
+    assert response.status_code == 504
+
+    generation_mock.assert_called_once()
