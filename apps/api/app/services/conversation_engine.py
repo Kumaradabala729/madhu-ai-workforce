@@ -4,7 +4,8 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import List, Optional, Tuple
 from uuid import UUID, uuid4
-
+from app.schemas.intent import IntentDetectionResponse
+from app.services.intent_detection import detect_intent
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -427,13 +428,15 @@ def get_conversation_context(
 # --------------------------------------------------
 
 
+
 @dataclass(frozen=True)
 class PreparedConversationGeneration:
     """
     Generated response awaiting database persistence.
 
     This object contains the original conversation
-    state required for subsequent conflict detection.
+    state required for subsequent conflict detection,
+    together with detected customer intentions.
     """
 
     organization_id: UUID
@@ -451,6 +454,9 @@ class PreparedConversationGeneration:
     history_messages_used: int
 
     knowledge_enabled: bool
+
+    intent_detection: Optional[IntentDetectionResponse] = None
+
 
 
 # --------------------------------------------------
@@ -537,6 +543,12 @@ def prepare_conversation_generation(
         )
 
     # Retrieve recent conversation history.
+        # Detect customer intent after validating
+    # organization, employee and conversation context.
+
+    intent_detection = detect_intent(
+        validated_request.content
+    )
 
     history = retrieve_conversation_history(
         db,
@@ -548,6 +560,7 @@ def prepare_conversation_generation(
 
     # Generate the response using the existing
     # LLM service and institute knowledge retrieval.
+
 
     response = generate_employee_response(
         db,
@@ -561,7 +574,9 @@ def prepare_conversation_generation(
             validated_request.knowledge_limit
         ),
         service=service,
+        intent_detection=intent_detection,
     )
+
 
     if not isinstance(response, LLMResponse):
         raise ConversationEngineError(
@@ -570,6 +585,7 @@ def prepare_conversation_generation(
 
     # Return the generated response and original
     # conversation state without database writes.
+
 
     return PreparedConversationGeneration(
         organization_id=organization_uuid,
@@ -582,7 +598,9 @@ def prepare_conversation_generation(
         knowledge_enabled=(
             validated_request.include_knowledge
         ),
+        intent_detection=intent_detection,
     )
+
 # --------------------------------------------------
 # GENERATED MESSAGE SERIALIZATION
 # --------------------------------------------------
@@ -667,6 +685,31 @@ def persist_conversation_generation(
                 ),
             )
 
+            # Revalidate intent detection data before
+            # persisting customer message metadata.
+
+            expected_intent = detect_intent(
+                validated_content
+            )
+
+            if prepared.intent_detection is None:
+
+                intent_detection = expected_intent
+
+            else:
+
+                intent_detection = (
+                    IntentDetectionResponse.model_validate(
+                        prepared.intent_detection.model_dump()
+                    )
+                )
+
+                if intent_detection != expected_intent:
+
+                    raise ValueError(
+                        "Intent detection does not match message content"
+                    )
+
         except ValueError:
             raise ConversationValidationError(
                 "Invalid prepared generation data"
@@ -725,7 +768,11 @@ def persist_conversation_generation(
             conversation_id=conversation.id,
             role="user",
             content=validated_content,
-            metadata_=None,
+            metadata_={
+                "intent_detection": intent_detection.model_dump(
+                    mode="json"
+                ),
+            },
             created_at=user_created_at,
         )
 
@@ -765,6 +812,7 @@ def persist_conversation_generation(
         # Build and validate the response before committing.
         # This avoids a post-commit refresh failure.
 
+
         result = ConversationGenerationResponse(
             conversation_id=conversation.id,
             user_message=serialize_generated_message(
@@ -774,7 +822,9 @@ def persist_conversation_generation(
                 assistant_message
             ),
             generation=generation,
+            intent_detection=intent_detection,
         )
+
 
         # Commit both messages and conversation changes.
 

@@ -2,7 +2,7 @@ from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 from uuid import uuid4
-
+from app.services.intent_detection import detect_intent
 import pytest
 
 from fastapi.testclient import TestClient
@@ -1127,5 +1127,108 @@ def test_api_does_not_retry_provider_failure(
     )
 
     assert response.status_code == 504
+
+    generation_mock.assert_called_once()
+
+# --------------------------------------------------
+# DAY 76 - INTENT DETECTION API INTEGRATION
+# --------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "content,expected_intent,expected_human",
+    [
+        (
+            "What is the course fee?",
+            "fee_enquiry",
+            False,
+        ),
+        (
+            "I want to join today",
+            "admission_enquiry",
+            False,
+        ),
+        (
+            "I want to talk to a human",
+            "human_escalation",
+            True,
+        ),
+        (
+            "ఫీజు ఎంత",
+            "fee_enquiry",
+            False,
+        ),
+    ],
+)
+def test_generation_returns_structured_intent(
+    admin,
+    url,
+    generation_mock,
+    expected_response,
+    content,
+    expected_intent,
+    expected_human,
+):
+
+    detected = detect_intent(content)
+
+    updated_user_message = (
+        expected_response.user_message.model_copy(
+            update={
+                "content": content,
+                "metadata": {
+                    "intent_detection": (
+                        detected.model_dump(
+                            mode="json"
+                        )
+                    ),
+                },
+            }
+        )
+    )
+
+    generation_mock.return_value = (
+        expected_response.model_copy(
+            update={
+                "user_message": updated_user_message,
+                "intent_detection": detected,
+            }
+        )
+    )
+
+    response = client.post(
+        url,
+        json={
+            "content": content,
+        },
+    )
+
+    assert response.status_code == 201
+
+    data = response.json()
+
+    intent = data["intent_detection"]
+
+    assert intent["primary_intent"]["intent"] == (
+        expected_intent
+    )
+
+    assert intent["requires_human"] is expected_human
+
+    assert intent["engine_version"] == "1.0.0"
+
+    assert intent == detected.model_dump(
+        mode="json"
+    )
+
+    assert data["user_message"]["metadata"][
+        "intent_detection"
+    ] == intent
+
+    assert data["user_message"]["content"] == content
+
+    assert "intent_detection" not in (
+        data["assistant_message"]["metadata"]
+    )
 
     generation_mock.assert_called_once()

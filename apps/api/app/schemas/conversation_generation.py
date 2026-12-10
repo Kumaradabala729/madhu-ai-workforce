@@ -10,7 +10,7 @@ from pydantic import (
 )
 
 from app.schemas.llm import LLMUsage
-
+from app.schemas.intent import IntentDetectionResponse
 
 # --------------------------------------------------
 # GENERATION LIMITS
@@ -184,3 +184,5 @@ class ConversationGenerationResponse(BaseModel):
     assistant_message: GeneratedMessageResponse
 
     generation: ConversationGenerationMetadata
+
+    intent_detection: Optional[IntentDetectionResponse] = None

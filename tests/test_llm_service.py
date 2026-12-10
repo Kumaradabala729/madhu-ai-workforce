@@ -2,7 +2,7 @@ import json
 from types import SimpleNamespace
 from unittest.mock import Mock
 from uuid import uuid4
-
+from app.services.intent_detection import detect_intent
 import httpx
 import pytest
 
@@ -2223,3 +2223,233 @@ def test_employee_pipeline_with_http_provider(
     assert response.provider == "openai_compatible"
     assert response.usage.total_tokens == 30
     assert "INR 15000" in response.content
+
+# --------------------------------------------------
+# DAY 76 - LLM INTENT ADVISORY INTEGRATION
+# --------------------------------------------------
+
+
+def test_employee_request_includes_intent_advisory():
+
+    employee = make_employee()
+
+    content = "What is the course fee?"
+
+    detected = detect_intent(content)
+
+    request = build_employee_llm_request(
+        Mock(),
+        employee,
+        content,
+        include_knowledge=False,
+        intent_detection=detected,
+    )
+
+    system_prompt = request.messages[0].content
+
+    assert "# Customer Intent Advisory" in system_prompt
+
+    assert "Primary intent: fee_enquiry" in system_prompt
+
+    assert "pricing_interest" in system_prompt
+
+    assert request.messages[-1].role == "user"
+
+    assert request.messages[-1].content == content
+
+
+def test_employee_request_without_intent_advisory():
+
+    request = build_employee_llm_request(
+        Mock(),
+        make_employee(),
+        "Hello",
+        include_knowledge=False,
+    )
+
+    assert "# Customer Intent Advisory" not in (
+        request.messages[0].content
+    )
+
+
+def test_employee_request_rejects_mismatched_intent():
+
+    with pytest.raises(
+        LLMRequestError,
+        match="Intent context does not match user message",
+    ):
+
+        build_employee_llm_request(
+            Mock(),
+            make_employee(),
+            "What is the course fee?",
+            include_knowledge=False,
+            intent_detection=detect_intent("Hello"),
+        )
+
+
+def test_employee_request_rejects_modified_intent():
+
+    content = "What is the course fee?"
+
+    detected = detect_intent(content)
+
+    detected.primary_intent.matched_keywords.append(
+        "fabricated keyword"
+    )
+
+    with pytest.raises(LLMRequestError):
+
+        build_employee_llm_request(
+            Mock(),
+            make_employee(),
+            content,
+            include_knowledge=False,
+            intent_detection=detected,
+        )
+
+
+def test_employee_request_preserves_history_with_intent():
+
+    content = "What is the course fee?"
+
+    history = [
+        LLMMessage(
+            role="user",
+            content="Hello",
+        ),
+        LLMMessage(
+            role="assistant",
+            content="Welcome",
+        ),
+    ]
+
+    request = build_employee_llm_request(
+        Mock(),
+        make_employee(),
+        content,
+        history=history,
+        include_knowledge=False,
+        intent_detection=detect_intent(content),
+    )
+
+    assert [
+        message.role
+        for message in request.messages
+    ] == [
+        "system",
+        "user",
+        "assistant",
+        "user",
+    ]
+
+    assert request.messages[1:3] == history
+
+    assert request.messages[-1].content == content
+
+
+def test_employee_request_combines_knowledge_and_intent(
+    monkeypatch,
+):
+
+    employee = make_employee()
+
+    content = "What is the Python course fee?"
+
+    knowledge = make_knowledge(employee)
+
+    retrieval_mock = Mock(
+        return_value=[knowledge]
+    )
+
+    monkeypatch.setattr(
+        llm_service,
+        "retrieve_knowledge",
+        retrieval_mock,
+    )
+
+    request = build_employee_llm_request(
+        Mock(),
+        employee,
+        content,
+        include_knowledge=True,
+        intent_detection=detect_intent(content),
+    )
+
+    system_prompt = request.messages[0].content
+
+    assert "# Institute Reference Data" in system_prompt
+
+    assert "INR 15000" in system_prompt
+
+    assert "# Customer Intent Advisory" in system_prompt
+
+    assert "Primary intent: fee_enquiry" in system_prompt
+
+    retrieval_mock.assert_called_once()
+
+
+def test_employee_request_human_assistance_advisory():
+
+    content = "I want to talk to a human"
+
+    request = build_employee_llm_request(
+        Mock(),
+        make_employee(),
+        content,
+        include_knowledge=False,
+        intent_detection=detect_intent(content),
+    )
+
+    system_prompt = request.messages[0].content
+
+    assert "Human assistance recommended: yes" in (
+        system_prompt
+    )
+
+    assert "Respond empathetically" in system_prompt
+
+    assert (
+        "Do not claim that a transfer or escalation "
+        "has already been completed."
+    ) in system_prompt
+
+
+def test_generate_employee_forwards_intent_to_llm():
+
+    content = "I want to join today"
+
+    expected_response = make_response()
+
+    service = Mock()
+
+    service.generate.return_value = expected_response
+
+    db = Mock()
+
+    result = generate_employee_response(
+        db,
+        make_employee(),
+        content,
+        include_knowledge=False,
+        service=service,
+        intent_detection=detect_intent(content),
+    )
+
+    assert result is expected_response
+
+    service.generate.assert_called_once()
+
+    request = service.generate.call_args.args[0]
+
+    system_prompt = request.messages[0].content
+
+    assert "Primary intent: admission_enquiry" in (
+        system_prompt
+    )
+
+    assert "immediate_joining" in system_prompt
+
+    assert request.messages[-1].content == content
+
+    db.commit.assert_not_called()

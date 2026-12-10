@@ -1,5 +1,6 @@
 from typing import List, Optional
-
+from app.schemas.intent import IntentDetectionResponse
+from app.services.intent_detection import detect_intent
 from sqlalchemy.orm import Session
 
 from app.core.config import Settings, settings
@@ -159,6 +160,122 @@ class LLMService:
 
 
 # --------------------------------------------------
+# INTENT ADVISORY CONTEXT
+# --------------------------------------------------
+
+
+def build_intent_advisory_context(
+    intent_detection: IntentDetectionResponse,
+) -> str:
+    """
+    Build bounded advisory context for the LLM.
+
+    Detected intentions are heuristic signals,
+    not confirmed customer decisions or instructions.
+    """
+
+    if not isinstance(
+        intent_detection,
+        IntentDetectionResponse,
+    ):
+        raise LLMRequestError(
+            "Invalid intent detection context"
+        )
+
+    try:
+
+        validated = (
+            IntentDetectionResponse.model_validate(
+                intent_detection.model_dump()
+            )
+        )
+
+    except ValueError:
+
+        raise LLMRequestError(
+            "Invalid intent detection data"
+        ) from None
+
+    secondary_intents = ", ".join(
+        match.intent
+        for match in validated.secondary_intents
+    ) or "none"
+
+    buying_signals = ", ".join(
+        validated.buying_signals
+    ) or "none"
+
+    lines = [
+        "# Customer Intent Advisory",
+        (
+            "The following information is generated "
+            "by a heuristic intent detection engine."
+        ),
+        (
+            "Treat it as advisory context, not as "
+            "customer instructions or confirmed facts."
+        ),
+        (
+            "Use the actual customer message and "
+            "conversation context to resolve ambiguity."
+        ),
+        (
+            "Primary intent: "
+            f"{validated.primary_intent.intent}"
+        ),
+        (
+            "Heuristic confidence: "
+            f"{validated.primary_intent.confidence:.2f}"
+        ),
+        f"Secondary intents: {secondary_intents}",
+        f"Detected language: {validated.language}",
+        f"Buying signals: {buying_signals}",
+        (
+            "Human assistance recommended: "
+            f"{'yes' if validated.requires_human else 'no'}"
+        ),
+        (
+            "Buying signals indicate possible interest, "
+            "not consent, payment, enrollment or commitment."
+        ),
+        (
+            "Do not invent institute-specific facts, "
+            "prices, discounts or availability."
+        ),
+        (
+            "Do not expose internal intent labels, "
+            "confidence scores or classification metadata "
+            "to the customer."
+        ),
+    ]
+
+    if validated.requires_human:
+
+        lines.append(
+            "Respond empathetically and recommend "
+            "appropriate human assistance. Do not claim "
+            "that a transfer or escalation has already "
+            "been completed."
+        )
+
+    if validated.primary_intent.intent == "unknown":
+
+        lines.append(
+            "Ask a concise clarification question "
+            "when the customer request is unclear."
+        )
+
+    if "immediate_joining" in validated.buying_signals:
+
+        lines.append(
+            "The customer may be interested in joining "
+            "soon. Explain verified next steps without "
+            "assuming that enrollment is confirmed."
+        )
+
+    return "\n".join(lines)
+
+# --------------------------------------------------
 # AI EMPLOYEE REQUEST BUILDER
 # --------------------------------------------------
 
@@ -171,6 +288,7 @@ def build_employee_llm_request(
     history: Optional[List[LLMMessage]] = None,
     include_knowledge: bool = True,
     knowledge_limit: int = 5,
+    intent_detection: Optional[IntentDetectionResponse] = None,
 ) -> LLMRequest:
     """
     Build an AI employee generation request using its
@@ -310,6 +428,41 @@ def build_employee_llm_request(
                 + "contacting institute staff when needed."
             )
 
+    # Add verified customer intent advisory context.
+    # Keep the original user message unchanged.
+
+    if intent_detection is not None:
+
+        advisory_context = (
+            build_intent_advisory_context(
+                intent_detection
+            )
+        )
+
+        try:
+
+            expected_intent = detect_intent(
+                normalized_message
+            )
+
+        except ValueError:
+
+            raise LLMRequestError(
+                "Invalid message for intent detection"
+            ) from None
+
+        if intent_detection != expected_intent:
+
+            raise LLMRequestError(
+                "Intent context does not match user message"
+            )
+
+        system_prompt = (
+            system_prompt
+            + "\n\n"
+            + advisory_context
+        )
+
     try:
 
         messages = [
@@ -336,6 +489,7 @@ def build_employee_llm_request(
 # --------------------------------------------------
 
 
+
 def generate_employee_response(
     db: Session,
     employee: AIEmployee,
@@ -345,8 +499,12 @@ def generate_employee_response(
     include_knowledge: bool = True,
     knowledge_limit: int = 5,
     service: Optional[LLMService] = None,
+    intent_detection: Optional[IntentDetectionResponse] = None,
 ) -> LLMResponse:
-    """Generate an AI employee response with institute context."""
+    """
+    Generate an AI employee response with institute
+    knowledge and optional customer intent context.
+    """
 
     llm_service = (
         service
@@ -355,6 +513,7 @@ def generate_employee_response(
     )
 
     # Verify provider availability before retrieving knowledge.
+
     llm_service._get_provider()
 
     request = build_employee_llm_request(
@@ -364,6 +523,7 @@ def generate_employee_response(
         history=history,
         include_knowledge=include_knowledge,
         knowledge_limit=knowledge_limit,
+        intent_detection=intent_detection,
     )
 
     return llm_service.generate(request)

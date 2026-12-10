@@ -2,7 +2,8 @@ from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 from uuid import uuid4
-
+from dataclasses import replace
+from app.services.intent_detection import detect_intent
 import pytest
 
 from pydantic import ValidationError
@@ -13,7 +14,10 @@ from app.schemas.llm import (
     LLMResponse,
     LLMUsage,
 )
-
+from app.schemas.intent import (
+    IntentDetectionResponse,
+    IntentMatch,
+)
 from app.schemas.conversation_generation import (
     ConversationGenerationRequest,
     ConversationGenerationResponse,
@@ -1134,6 +1138,21 @@ def test_prepare_generation_success(
         history_limit=20,
     )
 
+
+    expected_intent = IntentDetectionResponse(
+        primary_intent=IntentMatch(
+            intent="fee_enquiry",
+            confidence=0.70,
+            matched_keywords=["course fee"],
+        ),
+        secondary_intents=[],
+        language="en",
+        buying_signals=["pricing_interest"],
+        requires_human=False,
+    )
+
+    assert result.intent_detection == expected_intent
+
     generation_mock.assert_called_once_with(
         db,
         context.employee,
@@ -1142,7 +1161,9 @@ def test_prepare_generation_success(
         include_knowledge=True,
         knowledge_limit=5,
         service=None,
+        intent_detection=expected_intent,
     )
+
 
     db.add_all.assert_not_called()
     db.commit.assert_not_called()
@@ -1189,6 +1210,21 @@ def test_prepare_generation_custom_configuration(
         history_limit=0,
     )
 
+
+    expected_intent = IntentDetectionResponse(
+        primary_intent=IntentMatch(
+            intent="greeting",
+            confidence=0.45,
+            matched_keywords=["hello"],
+        ),
+        secondary_intents=[],
+        language="en",
+        buying_signals=[],
+        requires_human=False,
+    )
+
+    assert result.intent_detection == expected_intent
+
     generation_mock.assert_called_once_with(
         db,
         context.employee,
@@ -1197,7 +1233,9 @@ def test_prepare_generation_custom_configuration(
         include_knowledge=False,
         knowledge_limit=3,
         service=service,
+        intent_detection=expected_intent,
     )
+
 
 
 def test_prepare_rejects_unvalidated_request(
@@ -1424,7 +1462,29 @@ def test_persist_generation_success(
         is None
     )
 
-    assert user.metadata_ is None
+    expected_intent = IntentDetectionResponse(
+        primary_intent=IntentMatch(
+            intent="fee_enquiry",
+            confidence=0.70,
+            matched_keywords=["course fee"],
+        ),
+        secondary_intents=[],
+        language="en",
+        buying_signals=["pricing_interest"],
+        requires_human=False,
+    )
+
+    expected_metadata = {
+        "intent_detection": expected_intent.model_dump(
+            mode="json"
+        )
+    }
+
+    assert user.metadata_ == expected_metadata
+
+    assert result.intent_detection == expected_intent
+
+    assert result.user_message.metadata == expected_metadata
 
     assert assistant.metadata_["generated_by_ai"] is True
 
@@ -1846,4 +1906,277 @@ def test_engine_propagates_persistence_failure(
         )
 
     db.rollback.assert_called_once()
+    db.commit.assert_not_called()
+
+# --------------------------------------------------
+# DAY 76 - INTENT DETECTION INTEGRATION
+# --------------------------------------------------
+
+
+def test_persist_intent_metadata(
+    db,
+    context,
+    prepared,
+    monkeypatch,
+):
+
+    mock_persistence_context(
+        monkeypatch,
+        context,
+    )
+
+    expected = detect_intent(
+        prepared.user_content
+    )
+
+    prepared = replace(
+        prepared,
+        intent_detection=expected,
+    )
+
+    result = engine.persist_conversation_generation(
+        db,
+        prepared,
+    )
+
+    messages = db.add_all.call_args.args[0]
+
+    user_message = messages[0]
+
+    assert user_message.role == "user"
+
+    assert user_message.metadata_ == {
+        "intent_detection": expected.model_dump(
+            mode="json"
+        )
+    }
+
+    assert result.intent_detection == expected
+
+    db.commit.assert_called_once()
+
+
+def test_persist_intent_response_consistency(
+    db,
+    context,
+    prepared,
+    monkeypatch,
+):
+
+    mock_persistence_context(
+        monkeypatch,
+        context,
+    )
+
+    result = engine.persist_conversation_generation(
+        db,
+        prepared,
+    )
+
+    assert result.intent_detection is not None
+
+    assert result.user_message.metadata[
+        "intent_detection"
+    ] == result.intent_detection.model_dump(
+        mode="json"
+    )
+
+
+def test_persist_intent_keeps_assistant_metadata(
+    db,
+    context,
+    prepared,
+    monkeypatch,
+):
+
+    mock_persistence_context(
+        monkeypatch,
+        context,
+    )
+
+    result = engine.persist_conversation_generation(
+        db,
+        prepared,
+    )
+
+    metadata = result.assistant_message.metadata
+
+    assert metadata["generated_by_ai"] is True
+
+    assert metadata["provider"] == (
+        prepared.response.provider
+    )
+
+    assert "intent_detection" not in metadata
+
+
+def test_persist_intent_legacy_prepared_generation(
+    db,
+    context,
+    prepared,
+    monkeypatch,
+):
+
+    mock_persistence_context(
+        monkeypatch,
+        context,
+    )
+
+    prepared = replace(
+        prepared,
+        intent_detection=None,
+    )
+
+    result = engine.persist_conversation_generation(
+        db,
+        prepared,
+    )
+
+    assert result.intent_detection == detect_intent(
+        prepared.user_content
+    )
+
+    db.commit.assert_called_once()
+
+
+def test_persist_rejects_mismatched_intent(
+    db,
+    prepared,
+):
+
+    prepared = replace(
+        prepared,
+        user_content="What is the course fee?",
+        intent_detection=detect_intent("Hello"),
+    )
+
+    with pytest.raises(
+        engine.ConversationValidationError
+    ):
+
+        engine.persist_conversation_generation(
+            db,
+            prepared,
+        )
+
+    db.rollback.assert_called_once()
+
+    db.add_all.assert_not_called()
+
+    db.commit.assert_not_called()
+
+
+def test_persist_rejects_modified_intent_keywords(
+    db,
+    prepared,
+):
+
+    detected = detect_intent(
+        "What is the course fee?"
+    )
+
+    detected.primary_intent.matched_keywords.append(
+        "fabricated keyword"
+    )
+
+    prepared = replace(
+        prepared,
+        user_content="What is the course fee?",
+        intent_detection=detected,
+    )
+
+    with pytest.raises(
+        engine.ConversationValidationError
+    ):
+
+        engine.persist_conversation_generation(
+            db,
+            prepared,
+        )
+
+    db.rollback.assert_called_once()
+
+    db.add_all.assert_not_called()
+
+    db.commit.assert_not_called()
+
+
+def test_persist_intent_rolls_back_on_flush_failure(
+    db,
+    context,
+    prepared,
+    monkeypatch,
+):
+
+    mock_persistence_context(
+        monkeypatch,
+        context,
+    )
+
+    prepared = replace(
+        prepared,
+        intent_detection=detect_intent(
+            prepared.user_content
+        ),
+    )
+
+    db.flush.side_effect = RuntimeError(
+        "Database failure"
+    )
+
+    with pytest.raises(
+        engine.ConversationPersistenceError
+    ):
+
+        engine.persist_conversation_generation(
+            db,
+            prepared,
+        )
+
+    db.add_all.assert_called_once()
+
+    db.rollback.assert_called_once()
+
+    db.commit.assert_not_called()
+
+
+def test_intent_detection_skipped_on_context_failure(
+    db,
+    context,
+    request_data,
+    monkeypatch,
+):
+
+    detector = MagicMock()
+
+    monkeypatch.setattr(
+        engine,
+        "detect_intent",
+        detector,
+    )
+
+    monkeypatch.setattr(
+        engine,
+        "get_conversation_context",
+        MagicMock(
+            side_effect=engine.ConversationAccessError(
+                "Organization mismatch"
+            )
+        ),
+    )
+
+    with pytest.raises(
+        engine.ConversationAccessError
+    ):
+
+        engine.prepare_conversation_generation(
+            db,
+            *context_args(context),
+            request_data,
+        )
+
+    detector.assert_not_called()
+
+    db.add_all.assert_not_called()
+
     db.commit.assert_not_called()
