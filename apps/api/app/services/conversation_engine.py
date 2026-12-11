@@ -6,7 +6,7 @@ from typing import List, Optional, Tuple
 from uuid import UUID, uuid4
 from app.schemas.intent import IntentDetectionResponse
 from app.services.intent_detection import detect_intent
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.models.ai_employee import AIEmployee
@@ -29,6 +29,14 @@ from app.schemas.conversation_generation import (
     ConversationGenerationMetadata,
     ConversationGenerationResponse,
 )
+from app.schemas.lead_qualification import (
+    LeadQualificationRequest,
+    LeadQualificationResponse,
+    QualificationConversationContext,
+    MAX_CUSTOMER_MESSAGES,
+)
+
+from app.services.lead_qualification import qualify_lead
 logger = logging.getLogger(__name__)
 
 # --------------------------------------------------
@@ -296,6 +304,120 @@ def retrieve_conversation_history(
     history.reverse()
 
     return history
+
+# --------------------------------------------------
+# CUSTOMER MESSAGE COUNT
+# --------------------------------------------------
+
+
+def count_customer_messages(
+    db: Session,
+    organization_id: UUID,
+    employee_id: UUID,
+    conversation_id: UUID,
+) -> int:
+    """
+    Count persisted customer messages within the
+    requested organization, employee and conversation.
+
+    Assistant and system messages are excluded.
+
+    This count is independent of the LLM history limit.
+    """
+
+    organization_uuid = validate_uuid(
+        organization_id,
+        "organization ID",
+    )
+
+    employee_uuid = validate_uuid(
+        employee_id,
+        "AI employee ID",
+    )
+
+    conversation_uuid = validate_uuid(
+        conversation_id,
+        "conversation ID",
+    )
+
+    statement = (
+        select(func.count(Message.id))
+        .select_from(Message)
+        .join(
+            Conversation,
+            Message.conversation_id == Conversation.id,
+        )
+        .where(
+            Conversation.organization_id == organization_uuid,
+            Conversation.ai_employee_id == employee_uuid,
+            Conversation.id == conversation_uuid,
+            Message.conversation_id == conversation_uuid,
+            Message.role == "user",
+        )
+    )
+
+    count = db.execute(
+        statement
+    ).scalar_one()
+
+    if type(count) is not int or count < 0:
+
+        raise ConversationHistoryError(
+            "Invalid customer message count"
+        )
+
+    return count
+
+
+# --------------------------------------------------
+# CONVERSATION LEAD QUALIFICATION
+# --------------------------------------------------
+
+
+def qualify_conversation_message(
+    db: Session,
+    organization_id: UUID,
+    employee_id: UUID,
+    conversation_id: UUID,
+    intent_detection: IntentDetectionResponse,
+) -> LeadQualificationResponse:
+    """
+    Qualify the incoming customer message using
+    trusted server-side conversation information.
+
+    The incoming message has not yet been persisted,
+    so it contributes one additional customer message.
+
+    No CRM lead profile is assumed because conversations
+    do not currently have a verified CRM lead association.
+    """
+
+    previous_customer_messages = count_customer_messages(
+        db,
+        organization_id,
+        employee_id,
+        conversation_id,
+    )
+
+    customer_message_count = min(
+        previous_customer_messages + 1,
+        MAX_CUSTOMER_MESSAGES,
+    )
+
+    qualification_request = LeadQualificationRequest(
+        intent_detection=intent_detection,
+        lead_profile=None,
+        conversation_context=QualificationConversationContext(
+            customer_message_count=customer_message_count,
+        ),
+    )
+
+    return qualify_lead(
+        qualification_request
+    )
+
+
+
 # --------------------------------------------------
 # CONVERSATION CONTEXT LOOKUP
 # --------------------------------------------------
@@ -748,7 +870,16 @@ def persist_conversation_generation(
             raise ConversationConflictError(
                 "Conversation changed during AI generation"
             )
+        # Calculate lead qualification using the locked
+        # conversation and trusted server-side data.
 
+        lead_qualification = qualify_conversation_message(
+            db=db,
+            organization_id=prepared.organization_id,
+            employee_id=prepared.employee_id,
+            conversation_id=prepared.conversation_id,
+            intent_detection=intent_detection,
+        )
         # Ensure deterministic ordering of the new
         # user and assistant messages.
 
@@ -770,6 +901,9 @@ def persist_conversation_generation(
             content=validated_content,
             metadata_={
                 "intent_detection": intent_detection.model_dump(
+                    mode="json"
+                ),
+                "lead_qualification": lead_qualification.model_dump(
                     mode="json"
                 ),
             },
@@ -823,6 +957,7 @@ def persist_conversation_generation(
             ),
             generation=generation,
             intent_detection=intent_detection,
+            lead_qualification=lead_qualification,
         )
 
 

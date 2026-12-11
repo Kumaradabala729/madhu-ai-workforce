@@ -1232,3 +1232,209 @@ def test_generation_returns_structured_intent(
     )
 
     generation_mock.assert_called_once()
+
+# --------------------------------------------------
+# LEAD QUALIFICATION API RESPONSE
+# --------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "content,expected_score,expected_category,expected_priority",
+    [
+        (
+            "What is the Python course fee?",
+            17,
+            "cold",
+            "low",
+        ),
+        (
+            "Hello, what is the Python course fee? "
+            "I want to attend a demo class. "
+            "I am ready to join today.",
+            79,
+            "hot",
+            "high",
+        ),
+    ],
+)
+def test_generation_api_lead_qualification(
+    admin,
+    url,
+    generation_mock,
+    expected_response,
+    content,
+    expected_score,
+    expected_category,
+    expected_priority,
+):
+
+    from app.schemas.lead_qualification import (
+        LeadQualificationRequest,
+    )
+
+    from app.services.lead_qualification import (
+        qualify_lead,
+    )
+
+    intent = detect_intent(content)
+
+    qualification = qualify_lead(
+        LeadQualificationRequest(
+            intent_detection=intent
+        )
+    )
+
+    user_message = expected_response.user_message.model_copy(
+        update={
+            "content": content,
+            "metadata": {
+                "intent_detection": intent.model_dump(
+                    mode="json"
+                ),
+                "lead_qualification": (
+                    qualification.model_dump(
+                        mode="json"
+                    )
+                ),
+            },
+        }
+    )
+
+    generation_mock.return_value = (
+        ConversationGenerationResponse.model_validate(
+            {
+                **expected_response.model_dump(),
+                "user_message": user_message.model_dump(),
+                "intent_detection": intent.model_dump(),
+                "lead_qualification": (
+                    qualification.model_dump()
+                ),
+            }
+        )
+    )
+
+    response = client.post(
+        url,
+        json={"content": content},
+    )
+
+    assert response.status_code == 201
+
+    data = response.json()
+
+    result = data["lead_qualification"]
+
+    assert result["score"] == expected_score
+
+    assert result["category"] == expected_category
+
+    assert result["priority"] == expected_priority
+
+    assert result["engine_version"] == "1.0.0"
+
+    assert result["lead_profile_available"] is False
+
+    assert result["customer_message_count"] == 1
+
+    assert data["user_message"]["metadata"][
+        "lead_qualification"
+    ] == result
+
+    assert data["intent_detection"] == (
+        intent.model_dump(mode="json")
+    )
+
+    assert "lead_qualification" not in (
+        data["assistant_message"]["metadata"]
+    )
+
+    generation_mock.assert_called_once()
+
+
+def test_generation_api_human_assistance_qualification(
+    admin,
+    url,
+    generation_mock,
+    expected_response,
+):
+
+    from app.schemas.lead_qualification import (
+        LeadQualificationRequest,
+    )
+
+    from app.services.lead_qualification import (
+        qualify_lead,
+    )
+
+    content = "I want to speak to a human."
+
+    intent = detect_intent(content)
+
+    qualification = qualify_lead(
+        LeadQualificationRequest(
+            intent_detection=intent
+        )
+    )
+
+    user_message = expected_response.user_message.model_copy(
+        update={
+            "content": content,
+            "metadata": {
+                "intent_detection": intent.model_dump(
+                    mode="json"
+                ),
+                "lead_qualification": (
+                    qualification.model_dump(
+                        mode="json"
+                    )
+                ),
+            },
+        }
+    )
+
+    generation_mock.return_value = (
+        ConversationGenerationResponse.model_validate(
+            {
+                **expected_response.model_dump(),
+                "user_message": user_message.model_dump(),
+                "intent_detection": intent.model_dump(),
+                "lead_qualification": (
+                    qualification.model_dump()
+                ),
+            }
+        )
+    )
+
+    response = client.post(
+        url,
+        json={"content": content},
+    )
+
+    assert response.status_code == 201
+
+    result = response.json()["lead_qualification"]
+
+    assert result["requires_human"] is True
+
+    assert result["priority"] == "urgent"
+
+    assert result["recommended_action"] == (
+        "recommend_human_assistance"
+    )
+
+
+def test_generation_api_legacy_qualification_response(
+    admin,
+    url,
+    payload,
+    generation_mock,
+):
+
+    response = client.post(
+        url,
+        json=payload,
+    )
+
+    assert response.status_code == 201
+
+    assert response.json()["lead_qualification"] is None

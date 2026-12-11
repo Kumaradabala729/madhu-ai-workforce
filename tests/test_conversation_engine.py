@@ -78,8 +78,19 @@ def context():
 
 @pytest.fixture
 def db():
+    """
+    Provide a mock database session with a valid
+    default customer message count.
+    """
 
-    return MagicMock()
+    session = MagicMock()
+
+    # Default to a conversation with no previously
+    # persisted customer messages.
+
+    session.execute.return_value.scalar_one.return_value = 0
+
+    return session
 
 
 @pytest.fixture
@@ -1480,7 +1491,28 @@ def test_persist_generation_success(
         )
     }
 
+    assert result.lead_qualification is not None
+
+    expected_metadata["lead_qualification"] = (
+        result.lead_qualification.model_dump(
+            mode="json"
+        )
+    )
+
     assert user.metadata_ == expected_metadata
+
+    assert result.lead_qualification.score == 17
+
+    assert result.lead_qualification.category == "cold"
+
+    assert result.lead_qualification.priority == "low"
+
+    assert result.lead_qualification.customer_message_count == 1
+
+    assert (
+        result.lead_qualification.recommended_action
+        == "provide_information"
+    )
 
     assert result.intent_detection == expected_intent
 
@@ -1945,10 +1977,17 @@ def test_persist_intent_metadata(
 
     assert user_message.role == "user"
 
+    assert result.lead_qualification is not None
+
     assert user_message.metadata_ == {
         "intent_detection": expected.model_dump(
             mode="json"
-        )
+        ),
+        "lead_qualification": (
+            result.lead_qualification.model_dump(
+                mode="json"
+            )
+        ),
     }
 
     assert result.intent_detection == expected
@@ -2180,3 +2219,417 @@ def test_intent_detection_skipped_on_context_failure(
     db.add_all.assert_not_called()
 
     db.commit.assert_not_called()
+
+# --------------------------------------------------
+# LEAD QUALIFICATION PERSISTENCE
+# --------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "previous,expected_count,expected_engagement",
+    [
+        (0, 1, 0),
+        (1, 2, 2),
+        (3, 4, 6),
+        (5, 6, 10),
+        (100, 101, 10),
+        (10000, 10000, 10),
+    ],
+)
+def test_persist_qualification_engagement(
+    db,
+    context,
+    prepared,
+    monkeypatch,
+    previous,
+    expected_count,
+    expected_engagement,
+):
+
+    mock_persistence_context(
+        monkeypatch,
+        context,
+    )
+
+    db.execute.return_value.scalar_one.return_value = (
+        previous
+    )
+
+    result = engine.persist_conversation_generation(
+        db,
+        prepared,
+    )
+
+    qualification = result.lead_qualification
+
+    assert qualification is not None
+
+    assert qualification.customer_message_count == (
+        expected_count
+    )
+
+    assert (
+        qualification.score_breakdown.engagement_score
+        == expected_engagement
+    )
+
+    assert qualification.score == (
+        17 + expected_engagement
+    )
+
+    assert qualification.lead_profile_available is False
+
+    assert qualification.lead_status is None
+
+    assert qualification.score_breakdown.contact_score == 0
+
+    user, assistant = db.add_all.call_args.args[0]
+
+    expected_metadata = qualification.model_dump(
+        mode="json"
+    )
+
+    assert user.metadata_["lead_qualification"] == (
+        expected_metadata
+    )
+
+    assert result.user_message.metadata[
+        "lead_qualification"
+    ] == expected_metadata
+
+    assert "lead_qualification" not in assistant.metadata_
+
+    assert assistant.metadata_ == {
+        "generated_by_ai": True,
+        **result.generation.model_dump(mode="json"),
+    }
+
+    db.execute.assert_called_once()
+
+    db.add_all.assert_called_once()
+
+    db.flush.assert_called_once()
+
+    db.commit.assert_called_once()
+
+    db.rollback.assert_not_called()
+
+
+# --------------------------------------------------
+# QUALIFICATION FAILURE AND ROLLBACK
+# --------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "invalid_count",
+    [-1, None, True, False, "5", 5.0],
+)
+def test_persist_qualification_invalid_count_rollback(
+    db,
+    context,
+    prepared,
+    monkeypatch,
+    invalid_count,
+):
+
+    mock_persistence_context(
+        monkeypatch,
+        context,
+    )
+
+    original_timestamp = context.conversation.updated_at
+
+    original_summary = context.conversation.summary
+
+    original_summary_timestamp = (
+        context.conversation.summary_updated_at
+    )
+
+    db.execute.return_value.scalar_one.return_value = (
+        invalid_count
+    )
+
+    with pytest.raises(
+        engine.ConversationHistoryError,
+        match="Invalid customer message count",
+    ):
+
+        engine.persist_conversation_generation(
+            db,
+            prepared,
+        )
+
+    db.rollback.assert_called_once()
+
+    db.add_all.assert_not_called()
+
+    db.flush.assert_not_called()
+
+    db.commit.assert_not_called()
+
+    assert context.conversation.updated_at == (
+        original_timestamp
+    )
+
+    assert context.conversation.summary == (
+        original_summary
+    )
+
+    assert context.conversation.summary_updated_at == (
+        original_summary_timestamp
+    )
+
+
+def test_persist_qualification_service_failure(
+    db,
+    context,
+    prepared,
+    monkeypatch,
+):
+
+    mock_persistence_context(
+        monkeypatch,
+        context,
+    )
+
+    original_timestamp = context.conversation.updated_at
+
+    qualification_mock = MagicMock(
+        side_effect=RuntimeError(
+            "Sensitive qualification service details"
+        )
+    )
+
+    monkeypatch.setattr(
+        engine,
+        "qualify_lead",
+        qualification_mock,
+    )
+
+    with pytest.raises(
+        engine.ConversationPersistenceError,
+        match="Failed to persist conversation generation",
+    ) as error:
+
+        engine.persist_conversation_generation(
+            db,
+            prepared,
+        )
+
+    assert "Sensitive qualification" not in str(
+        error.value
+    )
+
+    qualification_mock.assert_called_once()
+
+    db.rollback.assert_called_once()
+
+    db.add_all.assert_not_called()
+
+    db.flush.assert_not_called()
+
+    db.commit.assert_not_called()
+
+    assert context.conversation.updated_at == (
+        original_timestamp
+    )
+
+
+def test_persist_qualification_count_query_failure(
+    db,
+    context,
+    prepared,
+    monkeypatch,
+):
+
+    mock_persistence_context(
+        monkeypatch,
+        context,
+    )
+
+    db.execute.side_effect = RuntimeError(
+        "Sensitive database details"
+    )
+
+    with pytest.raises(
+        engine.ConversationPersistenceError,
+        match="Failed to persist conversation generation",
+    ):
+
+        engine.persist_conversation_generation(
+            db,
+            prepared,
+        )
+
+    db.rollback.assert_called_once()
+
+    db.add_all.assert_not_called()
+
+    db.flush.assert_not_called()
+
+    db.commit.assert_not_called()
+
+
+# --------------------------------------------------
+# STALE GENERATION PROTECTION
+# --------------------------------------------------
+
+
+def test_stale_generation_skips_qualification(
+    db,
+    context,
+    prepared,
+    monkeypatch,
+):
+
+    context.conversation.updated_at = (
+        context.now + timedelta(seconds=1)
+    )
+
+    mock_persistence_context(
+        monkeypatch,
+        context,
+    )
+
+    qualification_mock = MagicMock()
+
+    monkeypatch.setattr(
+        engine,
+        "qualify_conversation_message",
+        qualification_mock,
+    )
+
+    with pytest.raises(
+        engine.ConversationConflictError
+    ):
+
+        engine.persist_conversation_generation(
+            db,
+            prepared,
+        )
+
+    qualification_mock.assert_not_called()
+
+    db.execute.assert_not_called()
+
+    db.add_all.assert_not_called()
+
+    db.flush.assert_not_called()
+
+    db.commit.assert_not_called()
+
+    db.rollback.assert_called_once()
+
+
+# --------------------------------------------------
+# HIGH INTEREST CONVERSATION
+# --------------------------------------------------
+
+
+def test_persist_hot_lead_qualification(
+    db,
+    context,
+    prepared,
+    monkeypatch,
+):
+
+    mock_persistence_context(
+        monkeypatch,
+        context,
+    )
+
+    content = (
+        "Hello, what is the Python course fee? "
+        "I want to attend a demo class. "
+        "I am ready to join today."
+    )
+
+    prepared = replace(
+        prepared,
+        user_content=content,
+        intent_detection=detect_intent(content),
+    )
+
+    db.execute.return_value.scalar_one.return_value = 5
+
+    result = engine.persist_conversation_generation(
+        db,
+        prepared,
+    )
+
+    qualification = result.lead_qualification
+
+    assert qualification is not None
+
+    assert qualification.score == 89
+
+    assert qualification.category == "hot"
+
+    assert qualification.priority == "high"
+
+    assert qualification.recommended_action == (
+        "prioritize_admission"
+    )
+
+    assert qualification.customer_message_count == 6
+
+    assert qualification.lead_profile_available is False
+
+    assert qualification.requires_human is False
+
+    assert result.user_message.metadata[
+        "lead_qualification"
+    ] == qualification.model_dump(mode="json")
+
+    db.commit.assert_called_once()
+
+
+# --------------------------------------------------
+# HUMAN ASSISTANCE PERSISTENCE
+# --------------------------------------------------
+
+
+def test_persist_human_assistance_qualification(
+    db,
+    context,
+    prepared,
+    monkeypatch,
+):
+
+    mock_persistence_context(
+        monkeypatch,
+        context,
+    )
+
+    content = "I want to speak to a human."
+
+    prepared = replace(
+        prepared,
+        user_content=content,
+        intent_detection=detect_intent(content),
+    )
+
+    result = engine.persist_conversation_generation(
+        db,
+        prepared,
+    )
+
+    qualification = result.lead_qualification
+
+    assert qualification is not None
+
+    assert qualification.requires_human is True
+
+    assert qualification.priority == "urgent"
+
+    assert qualification.recommended_action == (
+        "recommend_human_assistance"
+    )
+
+    assert result.user_message.metadata[
+        "lead_qualification"
+    ] == qualification.model_dump(mode="json")
+
+    db.commit.assert_called_once()
+
+    db.rollback.assert_not_called()

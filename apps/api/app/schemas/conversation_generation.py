@@ -11,6 +11,7 @@ from pydantic import (
 
 from app.schemas.llm import LLMUsage
 from app.schemas.intent import IntentDetectionResponse
+from app.schemas.lead_qualification import LeadQualificationResponse
 
 # --------------------------------------------------
 # GENERATION LIMITS
@@ -186,3 +187,5 @@ class ConversationGenerationResponse(BaseModel):
     generation: ConversationGenerationMetadata
 
     intent_detection: Optional[IntentDetectionResponse] = None
+
+    lead_qualification: Optional[LeadQualificationResponse] = None
