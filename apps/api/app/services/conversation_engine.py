@@ -1,11 +1,11 @@
+
 import logging
 
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import List, Optional, Tuple
 from uuid import UUID, uuid4
-from app.schemas.intent import IntentDetectionResponse
-from app.services.intent_detection import detect_intent
+
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
@@ -14,12 +14,8 @@ from app.models.conversation import Conversation
 from app.models.message import Message
 
 from app.schemas.llm import LLMMessage, LLMResponse
-
-from app.services.llm_service import (
-    LLMService,
-    generate_employee_response,
-)
-from app.services.llm_providers.base import LLMError
+from app.schemas.intent import IntentDetectionResponse
+from app.schemas.ai_action import AIActionResponse
 
 from app.schemas.conversation_generation import (
     DEFAULT_HISTORY_LIMIT,
@@ -29,6 +25,7 @@ from app.schemas.conversation_generation import (
     ConversationGenerationMetadata,
     ConversationGenerationResponse,
 )
+
 from app.schemas.lead_qualification import (
     LeadQualificationRequest,
     LeadQualificationResponse,
@@ -36,12 +33,35 @@ from app.schemas.lead_qualification import (
     MAX_CUSTOMER_MESSAGES,
 )
 
+from app.services.llm_service import (
+    LLMService,
+    generate_employee_response,
+)
+
+from app.services.llm_providers.base import LLMError
+
+from app.services.intent_detection import detect_intent
 from app.services.lead_qualification import qualify_lead
+
+from app.services.action_selection import (
+    SelectedAIAction,
+    ActionSelectionError,
+    select_qualification_action,
+)
+
+from app.services.action_persistence import (
+    ActionPersistenceError,
+    persist_selected_action,
+)
+
+
 logger = logging.getLogger(__name__)
+
 
 # --------------------------------------------------
 # CONVERSATION ENGINE LIMITS
 # --------------------------------------------------
+
 
 MAX_HISTORY_MESSAGE_LENGTH = 10000
 
@@ -82,7 +102,7 @@ class ConversationHistoryError(ConversationEngineError):
 
 
 class ConversationPersistenceError(ConversationEngineError):
-    """Conversation messages could not be persisted."""
+    """Conversation messages or AI actions could not be persisted."""
 
 
 class ConversationConflictError(ConversationEngineError):
@@ -217,7 +237,7 @@ def retrieve_conversation_history(
 
     conversation_uuid = validate_uuid(
         conversation_id,
-        "conversation ID",
+        "Conversation ID",
     )
 
     limit = validate_history_limit(history_limit)
@@ -305,6 +325,7 @@ def retrieve_conversation_history(
 
     return history
 
+
 # --------------------------------------------------
 # CUSTOMER MESSAGE COUNT
 # --------------------------------------------------
@@ -361,7 +382,6 @@ def count_customer_messages(
     ).scalar_one()
 
     if type(count) is not int or count < 0:
-
         raise ConversationHistoryError(
             "Invalid customer message count"
         )
@@ -415,7 +435,6 @@ def qualify_conversation_message(
     return qualify_lead(
         qualification_request
     )
-
 
 
 # --------------------------------------------------
@@ -545,10 +564,11 @@ def get_conversation_context(
     )
 
     return conversation, employee
+
+
 # --------------------------------------------------
 # PREPARED CONVERSATION GENERATION
 # --------------------------------------------------
-
 
 
 @dataclass(frozen=True)
@@ -578,7 +598,6 @@ class PreparedConversationGeneration:
     knowledge_enabled: bool
 
     intent_detection: Optional[IntentDetectionResponse] = None
-
 
 
 # --------------------------------------------------
@@ -664,13 +683,14 @@ def prepare_conversation_generation(
             "Invalid conversation update timestamp"
         )
 
-    # Retrieve recent conversation history.
-        # Detect customer intent after validating
+    # Detect customer intent after validating
     # organization, employee and conversation context.
 
     intent_detection = detect_intent(
         validated_request.content
     )
+
+    # Retrieve recent conversation history.
 
     history = retrieve_conversation_history(
         db,
@@ -682,7 +702,6 @@ def prepare_conversation_generation(
 
     # Generate the response using the existing
     # LLM service and institute knowledge retrieval.
-
 
     response = generate_employee_response(
         db,
@@ -699,7 +718,6 @@ def prepare_conversation_generation(
         intent_detection=intent_detection,
     )
 
-
     if not isinstance(response, LLMResponse):
         raise ConversationEngineError(
             "Invalid AI generation response"
@@ -707,7 +725,6 @@ def prepare_conversation_generation(
 
     # Return the generated response and original
     # conversation state without database writes.
-
 
     return PreparedConversationGeneration(
         organization_id=organization_uuid,
@@ -722,6 +739,7 @@ def prepare_conversation_generation(
         ),
         intent_detection=intent_detection,
     )
+
 
 # --------------------------------------------------
 # GENERATED MESSAGE SERIALIZATION
@@ -743,7 +761,206 @@ def serialize_generated_message(
 
 
 # --------------------------------------------------
-# ATOMIC CONVERSATION MESSAGE PERSISTENCE
+# CONVERSATION ACTION SELECTION
+# --------------------------------------------------
+
+
+def select_conversation_action(
+    *,
+    organization_id: UUID,
+    employee_id: UUID,
+    conversation_id: UUID,
+    source_message_id: UUID,
+    content: str,
+    intent_detection: IntentDetectionResponse,
+    lead_qualification: LeadQualificationResponse,
+) -> SelectedAIAction:
+    """
+    Select an internal AI action using trusted
+    conversation intent and qualification data.
+
+    This helper does not execute actions, write
+    database records, or manage transactions.
+    """
+
+    if not isinstance(
+        intent_detection,
+        IntentDetectionResponse,
+    ):
+        raise ConversationPersistenceError(
+            "Invalid conversation intent for action selection"
+        )
+
+    if not isinstance(
+        lead_qualification,
+        LeadQualificationResponse,
+    ):
+        raise ConversationPersistenceError(
+            "Invalid lead qualification for action selection"
+        )
+
+    try:
+        validated_intent = (
+            IntentDetectionResponse.model_validate(
+                intent_detection.model_dump()
+            )
+        )
+
+        validated_qualification = (
+            LeadQualificationResponse.model_validate(
+                lead_qualification.model_dump()
+            )
+        )
+
+        selected = select_qualification_action(
+            organization_id=organization_id,
+            ai_employee_id=employee_id,
+            conversation_id=conversation_id,
+            source_message_id=source_message_id,
+            content=content,
+            customer_message_count=(
+                validated_qualification.customer_message_count
+            ),
+            lead_profile=None,
+            expected_intent=validated_intent,
+            expected_qualification=validated_qualification,
+        )
+
+        return selected
+
+    except (ActionSelectionError, ValueError):
+        raise ConversationPersistenceError(
+            "Failed to select conversation AI action"
+        ) from None
+
+
+# --------------------------------------------------
+# CONVERSATION ACTION PERSISTENCE
+# --------------------------------------------------
+
+
+def persist_conversation_action(
+    db: Session,
+    *,
+    organization_id: UUID,
+    employee_id: UUID,
+    conversation_id: UUID,
+    source_message_id: UUID,
+    content: str,
+    intent_detection: IntentDetectionResponse,
+    lead_qualification: LeadQualificationResponse,
+) -> AIActionResponse:
+    """
+    Select and persist an internal conversation action.
+
+    The source customer message must already exist
+    in the caller's database transaction.
+
+    This function does not commit or roll back.
+    Transaction ownership remains with
+    persist_conversation_generation.
+    """
+
+    selected = select_conversation_action(
+        organization_id=organization_id,
+        employee_id=employee_id,
+        conversation_id=conversation_id,
+        source_message_id=source_message_id,
+        content=content,
+        intent_detection=intent_detection,
+        lead_qualification=lead_qualification,
+    )
+
+    try:
+        action = persist_selected_action(
+            db,
+            selected,
+        )
+
+        if not isinstance(
+            action,
+            AIActionResponse,
+        ):
+            raise ValueError(
+                "Invalid persisted AI action"
+            )
+
+        validated_action = (
+            AIActionResponse.model_validate(
+                action.model_dump()
+            )
+        )
+
+        # Validate persisted action ownership.
+
+        if (
+            validated_action.organization_id
+            != organization_id
+            or validated_action.ai_employee_id
+            != employee_id
+            or validated_action.conversation_id
+            != conversation_id
+            or validated_action.source_message_id
+            != source_message_id
+        ):
+            raise ValueError(
+                "Persisted action ownership mismatch"
+            )
+
+        # Validate persisted action classification.
+
+        if (
+            validated_action.action_type
+            != selected.policy.action_type
+            or validated_action.priority
+            != selected.policy.priority
+            or validated_action.qualification_score
+            != lead_qualification.score
+            or validated_action.source
+            != selected.request.source
+            or validated_action.engine_version
+            != selected.request.engine_version
+        ):
+            raise ValueError(
+                "Persisted action classification mismatch"
+            )
+
+        # Only terminal action records can be returned
+        # as part of a completed conversation generation.
+
+        if validated_action.status not in (
+            "completed",
+            "deferred",
+            "blocked",
+            "failed",
+        ):
+            raise ValueError(
+                "Persisted action is not terminal"
+            )
+
+        # A sanitized execution failure is a valid
+        # terminal result. Other statuses must match
+        # the selected action policy.
+
+        if (
+            validated_action.status != "failed"
+            and validated_action.status
+            != selected.policy.status
+        ):
+            raise ValueError(
+                "Persisted action policy mismatch"
+            )
+
+        return validated_action
+
+    except (ActionPersistenceError, ValueError):
+        raise ConversationPersistenceError(
+            "Failed to persist conversation AI action"
+        ) from None
+
+
+# --------------------------------------------------
+# ATOMIC CONVERSATION PERSISTENCE
 # --------------------------------------------------
 
 
@@ -752,7 +969,8 @@ def persist_conversation_generation(
     prepared: PreparedConversationGeneration,
 ) -> ConversationGenerationResponse:
     """
-    Persist the customer and assistant messages atomically.
+    Persist customer messages, assistant messages,
+    conversation updates and internal AI actions atomically.
 
     Revalidate conversation state under database row locks.
 
@@ -764,6 +982,8 @@ def persist_conversation_generation(
     """
 
     try:
+
+        # Validate the prepared generation object.
 
         if not isinstance(
             prepared,
@@ -815,11 +1035,9 @@ def persist_conversation_generation(
             )
 
             if prepared.intent_detection is None:
-
                 intent_detection = expected_intent
 
             else:
-
                 intent_detection = (
                     IntentDetectionResponse.model_validate(
                         prepared.intent_detection.model_dump()
@@ -827,7 +1045,6 @@ def persist_conversation_generation(
                 )
 
                 if intent_detection != expected_intent:
-
                     raise ValueError(
                         "Intent detection does not match message content"
                     )
@@ -836,6 +1053,8 @@ def persist_conversation_generation(
             raise ConversationValidationError(
                 "Invalid prepared generation data"
             ) from None
+
+        # Validate the original conversation timestamp.
 
         if (
             not isinstance(
@@ -850,6 +1069,7 @@ def persist_conversation_generation(
             )
 
         # Acquire row locks and refresh database state.
+        # Lock order: employee, conversation, source message.
 
         conversation, employee = (
             get_conversation_context(
@@ -870,6 +1090,7 @@ def persist_conversation_generation(
             raise ConversationConflictError(
                 "Conversation changed during AI generation"
             )
+
         # Calculate lead qualification using the locked
         # conversation and trusted server-side data.
 
@@ -880,8 +1101,13 @@ def persist_conversation_generation(
             conversation_id=prepared.conversation_id,
             intent_detection=intent_detection,
         )
+
         # Ensure deterministic ordering of the new
         # user and assistant messages.
+        #
+        # Action persistence independently verifies the
+        # chronological customer message count and rejects
+        # inconsistent qualification data.
 
         user_created_at = max(
             datetime.now(timezone.utc),
@@ -893,6 +1119,8 @@ def persist_conversation_generation(
             user_created_at
             + timedelta(microseconds=1)
         )
+
+        # Construct the customer message.
 
         user_message = Message(
             id=uuid4(),
@@ -909,6 +1137,8 @@ def persist_conversation_generation(
             },
             created_at=user_created_at,
         )
+
+        # Construct the generated assistant message.
 
         assistant_message = Message(
             id=uuid4(),
@@ -941,11 +1171,57 @@ def persist_conversation_generation(
             ]
         )
 
+        # Flush both messages before action persistence.
+        # The source customer message must exist in
+        # the current database transaction.
+
+        db.flush()
+
+        # Select and persist the internal AI action.
+        #
+        # The action shares the same database transaction
+        # as both messages and conversation updates.
+
+        ai_action = persist_conversation_action(
+            db=db,
+            organization_id=prepared.organization_id,
+            employee_id=prepared.employee_id,
+            conversation_id=conversation.id,
+            source_message_id=user_message.id,
+            content=validated_content,
+            intent_detection=intent_detection,
+            lead_qualification=lead_qualification,
+        )
+
+        # Build compact action metadata.
+        # The full execution result remains in ai_actions.
+
+        action_metadata = {
+            "id": str(ai_action.id),
+            "action_type": ai_action.action_type,
+            "priority": ai_action.priority,
+            "status": ai_action.status,
+            "qualification_score": (
+                ai_action.qualification_score
+            ),
+            "engine_version": ai_action.engine_version,
+        }
+
+        # Assign a new dictionary so SQLAlchemy detects
+        # the JSONB metadata modification.
+
+        user_message.metadata_ = {
+            **(user_message.metadata_ or {}),
+            "ai_action": action_metadata,
+        }
+
+        # Flush the metadata update before constructing
+        # the final response.
+
         db.flush()
 
         # Build and validate the response before committing.
         # This avoids a post-commit refresh failure.
-
 
         result = ConversationGenerationResponse(
             conversation_id=conversation.id,
@@ -958,10 +1234,41 @@ def persist_conversation_generation(
             generation=generation,
             intent_detection=intent_detection,
             lead_qualification=lead_qualification,
+            ai_action=ai_action,
         )
 
+        # Validate the consistency of the complete response.
+        #
+        # The persisted action must belong to the same
+        # conversation and source customer message.
+        #
+        # Intent, qualification and action metadata must
+        # remain consistent with the returned response.
 
-        # Commit both messages and conversation changes.
+        if (
+            result.ai_action != ai_action
+            or result.conversation_id != conversation.id
+            or result.user_message.id
+            != ai_action.source_message_id
+            or result.user_message.conversation_id
+            != conversation.id
+            or result.assistant_message.conversation_id
+            != conversation.id
+            or result.user_message.role != "user"
+            or result.assistant_message.role != "assistant"
+            or result.lead_qualification != lead_qualification
+            or result.intent_detection != intent_detection
+            or (result.user_message.metadata or {}).get(
+                "ai_action"
+            ) != action_metadata
+        ):
+            raise ConversationPersistenceError(
+                "Inconsistent conversation action response"
+            )
+
+        # Commit both messages, conversation changes,
+        # action metadata and the internal AI action
+        # atomically.
 
         db.commit()
 
@@ -969,17 +1276,34 @@ def persist_conversation_generation(
 
     except ConversationEngineError:
 
+        # Roll back all changes when a known conversation
+        # engine exception occurs.
+
         db.rollback()
 
         raise
 
-    except Exception:
+    except Exception as exc:
+
+        # Roll back all changes when an unexpected
+        # database or execution exception occurs.
 
         db.rollback()
+
+        # Log only the exception type.
+        # Do not expose customer messages, credentials,
+        # SQL parameters or provider response contents.
+
+        logger.error(
+            "Conversation persistence failed: error_type=%s",
+            type(exc).__name__,
+        )
 
         raise ConversationPersistenceError(
             "Failed to persist conversation generation"
         ) from None
+
+
 # --------------------------------------------------
 # MAIN CONVERSATION ENGINE
 # --------------------------------------------------
@@ -999,10 +1323,15 @@ def generate_conversation_response(
 
     Workflow:
         1. Validate conversation context.
-        2. Retrieve conversation history.
-        3. Generate the AI response.
-        4. Revalidate conversation state under row locks.
-        5. Persist both messages atomically.
+        2. Detect customer intent.
+        3. Retrieve conversation history.
+        4. Generate the AI response.
+        5. Revalidate conversation state under row locks.
+        6. Calculate lead qualification.
+        7. Persist customer and assistant messages.
+        8. Select and persist the internal AI action.
+        9. Associate action metadata with the customer message.
+        10. Validate and commit the complete transaction.
 
     The caller must authorize organization access.
 
@@ -1011,7 +1340,6 @@ def generate_conversation_response(
     """
 
     try:
-
         prepared = prepare_conversation_generation(
             db,
             organization_id,

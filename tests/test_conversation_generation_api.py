@@ -1438,3 +1438,856 @@ def test_generation_api_legacy_qualification_response(
     assert response.status_code == 201
 
     assert response.json()["lead_qualification"] is None
+
+
+
+# --------------------------------------------------
+# DAY 78 - AI ACTION API INTEGRATION
+# --------------------------------------------------
+
+
+def build_action_api_response(
+    context,
+    expected_response,
+    content,
+    *,
+    customer_message_count=1,
+    failed=False,
+):
+
+    from app.schemas.ai_action import AIActionResponse
+
+    from app.services.action_selection import (
+        select_qualification_action,
+    )
+
+    from app.services.action_execution import (
+        execute_selected_action,
+    )
+
+    intent = detect_intent(content)
+
+    selected = select_qualification_action(
+        organization_id=context.organization_id,
+        ai_employee_id=context.employee_id,
+        conversation_id=context.conversation_id,
+        source_message_id=expected_response.user_message.id,
+        content=content,
+        customer_message_count=customer_message_count,
+        lead_profile=None,
+        expected_intent=intent,
+    )
+
+    qualification = selected.request.qualification
+
+    result = execute_selected_action(selected)
+
+    if failed:
+
+        result = result.model_copy(
+            update={
+                "status": "failed",
+                "outcome": "execution_failed",
+                "reason_code": "execution_error",
+                "message": (
+                    "Internal action processing failed. "
+                    "No external action or CRM "
+                    "modification was performed."
+                ),
+            }
+        )
+
+    now = datetime.now(timezone.utc)
+
+    action = AIActionResponse(
+        id=uuid4(),
+        organization_id=context.organization_id,
+        ai_employee_id=context.employee_id,
+        conversation_id=context.conversation_id,
+        source_message_id=expected_response.user_message.id,
+        source=selected.request.source,
+        action_type=result.action_type,
+        priority=result.priority,
+        status=result.status,
+        qualification_score=qualification.score,
+        result=result,
+        created_at=now,
+        updated_at=now,
+        completed_at=now,
+        engine_version=selected.request.engine_version,
+    )
+
+    action_metadata = {
+        "id": str(action.id),
+        "action_type": action.action_type,
+        "priority": action.priority,
+        "status": action.status,
+        "qualification_score": action.qualification_score,
+        "engine_version": action.engine_version,
+    }
+
+    user_message = (
+        expected_response.user_message.model_copy(
+            update={
+                "content": content,
+                "metadata": {
+                    "intent_detection": (
+                        intent.model_dump(mode="json")
+                    ),
+                    "lead_qualification": (
+                        qualification.model_dump(mode="json")
+                    ),
+                    "ai_action": action_metadata,
+                },
+            }
+        )
+    )
+
+    return ConversationGenerationResponse.model_validate(
+        {
+            **expected_response.model_dump(),
+            "user_message": user_message.model_dump(),
+            "intent_detection": intent.model_dump(),
+            "lead_qualification": qualification.model_dump(),
+            "ai_action": action.model_dump(),
+        }
+    )
+
+
+# --------------------------------------------------
+# SUCCESSFUL ACTION RESPONSE SERIALIZATION
+# --------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "content,expected_action,expected_priority,expected_score",
+    [
+        (
+            "What is the Python course fee?",
+            "provide_information",
+            "low",
+            17,
+        ),
+        (
+            "Hello",
+            "provide_information",
+            "low",
+            0,
+        ),
+        (
+            "Hello, what is the Python course fee? "
+            "I want to attend a demo class. "
+            "I am ready to join today.",
+            "prioritize_admission",
+            "high",
+            79,
+        ),
+    ],
+    ids=[
+        "fee-enquiry",
+        "greeting",
+        "high-interest-admission",
+    ],
+)
+def test_generation_returns_completed_ai_action(
+    admin,
+    context,
+    url,
+    generation_mock,
+    expected_response,
+    content,
+    expected_action,
+    expected_priority,
+    expected_score,
+):
+
+    generated = build_action_api_response(
+        context,
+        expected_response,
+        content,
+    )
+
+    generation_mock.return_value = generated
+
+    response = client.post(
+        url,
+        json={"content": content},
+    )
+
+    assert response.status_code == 201
+
+    data = response.json()
+
+    action = data["ai_action"]
+
+    assert action is not None
+
+    assert action["action_type"] == expected_action
+
+    assert action["priority"] == expected_priority
+
+    assert action["status"] == "completed"
+
+    assert action["qualification_score"] == expected_score
+
+    assert action["engine_version"] == "1.0.0"
+
+    assert action["source"] == "conversation_qualification"
+
+    assert action["result"]["status"] == "completed"
+
+    assert action["result"]["external_action_performed"] is False
+
+    assert action["result"]["crm_updated"] is False
+
+    assert data == generated.model_dump(mode="json")
+
+    generation_mock.assert_called_once()
+
+
+# --------------------------------------------------
+# ACTION OWNERSHIP SERIALIZATION
+# --------------------------------------------------
+
+
+def test_generation_action_ownership(
+    admin,
+    context,
+    url,
+    payload,
+    generation_mock,
+    expected_response,
+):
+
+    generation_mock.return_value = (
+        build_action_api_response(
+            context,
+            expected_response,
+            payload["content"],
+        )
+    )
+
+    response = client.post(
+        url,
+        json=payload,
+    )
+
+    assert response.status_code == 201
+
+    data = response.json()
+
+    action = data["ai_action"]
+
+    assert action["organization_id"] == (
+        str(context.organization_id)
+    )
+
+    assert action["ai_employee_id"] == (
+        str(context.employee_id)
+    )
+
+    assert action["conversation_id"] == (
+        str(context.conversation_id)
+    )
+
+    assert action["conversation_id"] == (
+        data["conversation_id"]
+    )
+
+    assert action["source_message_id"] == (
+        data["user_message"]["id"]
+    )
+
+    assert action["source_message_id"] != (
+        data["assistant_message"]["id"]
+    )
+
+
+# --------------------------------------------------
+# CUSTOMER MESSAGE ACTION METADATA
+# --------------------------------------------------
+
+
+def test_generation_action_metadata_consistency(
+    admin,
+    context,
+    url,
+    payload,
+    generation_mock,
+    expected_response,
+):
+
+    generation_mock.return_value = (
+        build_action_api_response(
+            context,
+            expected_response,
+            payload["content"],
+        )
+    )
+
+    response = client.post(
+        url,
+        json=payload,
+    )
+
+    assert response.status_code == 201
+
+    data = response.json()
+
+    action = data["ai_action"]
+
+    metadata = data["user_message"]["metadata"]
+
+    assert metadata["ai_action"] == {
+        "id": action["id"],
+        "action_type": action["action_type"],
+        "priority": action["priority"],
+        "status": action["status"],
+        "qualification_score": action["qualification_score"],
+        "engine_version": action["engine_version"],
+    }
+
+    assert metadata["intent_detection"] == (
+        data["intent_detection"]
+    )
+
+    assert metadata["lead_qualification"] == (
+        data["lead_qualification"]
+    )
+
+    assert "ai_action" not in (
+        data["assistant_message"]["metadata"]
+    )
+
+    assert "result" not in metadata["ai_action"]
+
+
+# --------------------------------------------------
+# QUALIFICATION CONSISTENCY
+# --------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "customer_message_count",
+    [1, 2, 6, 10000],
+)
+def test_generation_action_qualification_consistency(
+    admin,
+    context,
+    url,
+    payload,
+    generation_mock,
+    expected_response,
+    customer_message_count,
+):
+
+    generation_mock.return_value = (
+        build_action_api_response(
+            context,
+            expected_response,
+            payload["content"],
+            customer_message_count=customer_message_count,
+        )
+    )
+
+    response = client.post(
+        url,
+        json=payload,
+    )
+
+    assert response.status_code == 201
+
+    data = response.json()
+
+    action = data["ai_action"]
+
+    qualification = data["lead_qualification"]
+
+    assert qualification["customer_message_count"] == (
+        customer_message_count
+    )
+
+    assert action["qualification_score"] == (
+        qualification["score"]
+    )
+
+    assert action["action_type"] == (
+        qualification["recommended_action"]
+    )
+
+    assert action["priority"] == (
+        qualification["priority"]
+    )
+
+    assert action["result"]["action_type"] == (
+        action["action_type"]
+    )
+
+    assert action["result"]["priority"] == (
+        action["priority"]
+    )
+
+
+# --------------------------------------------------
+# HUMAN ASSISTANCE ACTION
+# --------------------------------------------------
+
+
+def test_generation_returns_human_assistance_action(
+    admin,
+    context,
+    url,
+    generation_mock,
+    expected_response,
+):
+
+    content = "I want to speak to a human."
+
+    generation_mock.return_value = (
+        build_action_api_response(
+            context,
+            expected_response,
+            content,
+        )
+    )
+
+    response = client.post(
+        url,
+        json={"content": content},
+    )
+
+    assert response.status_code == 201
+
+    data = response.json()
+
+    action = data["ai_action"]
+
+    assert action["action_type"] == (
+        "recommend_human_assistance"
+    )
+
+    assert action["priority"] == "urgent"
+
+    assert action["status"] == "completed"
+
+    assert action["result"]["requires_human"] is True
+
+    assert action["result"]["outcome"] == (
+        "human_assistance_requested"
+    )
+
+    assert action["result"]["external_action_performed"] is False
+
+    assert action["result"]["crm_updated"] is False
+
+    assert data["lead_qualification"]["requires_human"] is True
+
+
+# --------------------------------------------------
+# DEFERRED FOLLOW-UP ACTION
+# --------------------------------------------------
+
+
+def test_generation_returns_deferred_follow_up_action(
+    admin,
+    context,
+    url,
+    generation_mock,
+    expected_response,
+):
+
+    content = (
+        "What is the Python course fee? "
+        "I want to attend a demo class. "
+        "I am ready to join today. "
+        "Please call me back."
+    )
+
+    generation_mock.return_value = (
+        build_action_api_response(
+            context,
+            expected_response,
+            content,
+            customer_message_count=6,
+        )
+    )
+
+    response = client.post(
+        url,
+        json={"content": content},
+    )
+
+    assert response.status_code == 201
+
+    data = response.json()
+
+    action = data["ai_action"]
+
+    assert action["action_type"] == "schedule_follow_up"
+
+    assert action["status"] == "deferred"
+
+    assert action["result"]["status"] == "deferred"
+
+    assert action["result"]["outcome"] == (
+        "follow_up_deferred"
+    )
+
+    assert action["result"]["reason_code"] == (
+        "follow_up_prerequisites_missing"
+    )
+
+    assert action["result"]["external_action_performed"] is False
+
+    assert action["result"]["crm_updated"] is False
+
+    assert data["user_message"]["metadata"][
+        "ai_action"
+    ]["status"] == "deferred"
+
+
+# --------------------------------------------------
+# FAILED ACTION RESPONSE
+# --------------------------------------------------
+
+
+def test_generation_returns_failed_action_result(
+    admin,
+    context,
+    url,
+    payload,
+    generation_mock,
+    expected_response,
+):
+
+    generation_mock.return_value = (
+        build_action_api_response(
+            context,
+            expected_response,
+            payload["content"],
+            failed=True,
+        )
+    )
+
+    response = client.post(
+        url,
+        json=payload,
+    )
+
+    assert response.status_code == 201
+
+    data = response.json()
+
+    action = data["ai_action"]
+
+    assert action["status"] == "failed"
+
+    assert action["result"]["status"] == "failed"
+
+    assert action["result"]["outcome"] == (
+        "execution_failed"
+    )
+
+    assert action["result"]["reason_code"] == (
+        "execution_error"
+    )
+
+    assert action["result"]["external_action_performed"] is False
+
+    assert action["result"]["crm_updated"] is False
+
+    assert data["user_message"]["metadata"][
+        "ai_action"
+    ]["status"] == "failed"
+
+    assert action["completed_at"] is not None
+
+    generation_mock.assert_called_once()
+
+
+# --------------------------------------------------
+# ACTION TIMESTAMP SERIALIZATION
+# --------------------------------------------------
+
+
+def test_generation_action_timestamps(
+    admin,
+    context,
+    url,
+    payload,
+    generation_mock,
+    expected_response,
+):
+
+    from app.schemas.ai_action import AIActionResponse
+
+    generated = build_action_api_response(
+        context,
+        expected_response,
+        payload["content"],
+    )
+
+    generation_mock.return_value = generated
+
+    response = client.post(
+        url,
+        json=payload,
+    )
+
+    assert response.status_code == 201
+
+    action = AIActionResponse.model_validate(
+        response.json()["ai_action"]
+    )
+
+    assert action == generated.ai_action
+
+    assert action.created_at.utcoffset() is not None
+
+    assert action.updated_at.utcoffset() is not None
+
+    assert action.completed_at.utcoffset() is not None
+
+    assert (
+        action.created_at
+        <= action.completed_at
+        <= action.updated_at
+    )
+
+
+# --------------------------------------------------
+# BACKWARD COMPATIBILITY
+# --------------------------------------------------
+
+
+def test_generation_legacy_response_without_ai_action(
+    admin,
+    url,
+    payload,
+    generation_mock,
+):
+
+    response = client.post(
+        url,
+        json=payload,
+    )
+
+    assert response.status_code == 201
+
+    assert response.json()["ai_action"] is None
+
+
+# --------------------------------------------------
+# ACTION PERSISTENCE ERROR MAPPING
+# --------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "Failed to select conversation AI action",
+        "Failed to persist conversation AI action",
+        "Inconsistent conversation action response",
+        "Sensitive action database details",
+    ],
+)
+def test_generation_action_persistence_error_mapping(
+    admin,
+    url,
+    payload,
+    generation_mock,
+    message,
+):
+
+    generation_mock.side_effect = (
+        ConversationPersistenceError(message)
+    )
+
+    response = client.post(
+        url,
+        json=payload,
+    )
+
+    assert response.status_code == 500
+
+    assert response.json() == {
+        "detail": "Unable to save generated conversation"
+    }
+
+    assert message not in response.text
+
+    generation_mock.assert_called_once()
+
+
+# --------------------------------------------------
+# ACTION REQUEST INJECTION PROTECTION
+# --------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("ai_action", {}),
+        ("action_type", "prioritize_admission"),
+        ("action_status", "completed"),
+        ("qualification_score", 100),
+        ("source_message_id", "forged-message"),
+        ("crm_updated", True),
+        ("external_action_performed", True),
+        ("lead_qualification", {"score": 100}),
+    ],
+)
+def test_generation_rejects_action_injection(
+    admin,
+    url,
+    generation_mock,
+    field,
+    value,
+):
+
+    response = client.post(
+        url,
+        json={
+            "content": "Hello",
+            field: value,
+        },
+    )
+
+    assert response.status_code == 422
+
+    generation_mock.assert_not_called()
+
+
+# --------------------------------------------------
+# TENANT ISOLATION
+# --------------------------------------------------
+
+
+def test_generation_action_cross_tenant_access_rejected(
+    admin,
+    context,
+    url,
+    payload,
+    generation_mock,
+    expected_response,
+):
+
+    generation_mock.return_value = (
+        build_action_api_response(
+            context,
+            expected_response,
+            payload["content"],
+        )
+    )
+
+    foreign_url = url.replace(
+        str(context.organization_id),
+        str(uuid4()),
+        1,
+    )
+
+    response = client.post(
+        foreign_url,
+        json=payload,
+    )
+
+    assert response.status_code == 403
+
+    assert response.json()["detail"] == (
+        "Access denied to this organization"
+    )
+
+    generation_mock.assert_not_called()
+
+    assert "ai_action" not in response.json()
+
+
+# --------------------------------------------------
+# API TRANSACTION OWNERSHIP
+# --------------------------------------------------
+
+
+def test_generation_action_transaction_delegation(
+    admin,
+    db,
+    context,
+    url,
+    payload,
+    generation_mock,
+    expected_response,
+):
+
+    generation_mock.return_value = (
+        build_action_api_response(
+            context,
+            expected_response,
+            payload["content"],
+        )
+    )
+
+    response = client.post(
+        url,
+        json=payload,
+    )
+
+    assert response.status_code == 201
+
+    assert response.json()["ai_action"] is not None
+
+    generation_mock.assert_called_once()
+
+    db.add.assert_not_called()
+
+    db.add_all.assert_not_called()
+
+    db.flush.assert_not_called()
+
+    db.commit.assert_not_called()
+
+    db.rollback.assert_not_called()
+
+
+# --------------------------------------------------
+# OPENAPI RESPONSE SCHEMA
+# --------------------------------------------------
+
+
+def test_generation_openapi_includes_ai_action():
+
+    schema = app.openapi()
+
+    response_schema = schema["components"]["schemas"][
+        "ConversationGenerationResponse"
+    ]
+
+    assert "ai_action" in response_schema["properties"]
+
+    assert "ai_action" not in (
+        response_schema.get("required", [])
+    )
+
+    action_schema = schema["components"]["schemas"][
+        "AIActionResponse"
+    ]
+
+    expected_fields = {
+        "id",
+        "organization_id",
+        "ai_employee_id",
+        "conversation_id",
+        "source_message_id",
+        "source",
+        "action_type",
+        "priority",
+        "status",
+        "qualification_score",
+        "result",
+        "created_at",
+        "updated_at",
+        "completed_at",
+        "engine_version",
+    }
+
+    assert expected_fields.issubset(
+        action_schema["properties"]
+    )

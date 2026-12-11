@@ -255,6 +255,52 @@ def mock_preparation_dependencies(
     )
 
 
+
+def make_persisted_action(db, selected):
+
+    from app.schemas.ai_action import AIActionResponse
+
+    from app.services.action_execution import (
+        execute_selected_action,
+    )
+
+    request = selected.request
+
+    result = execute_selected_action(selected)
+
+    now = datetime.now(timezone.utc)
+
+    return AIActionResponse(
+        id=uuid4(),
+        organization_id=request.organization_id,
+        ai_employee_id=request.ai_employee_id,
+        conversation_id=request.conversation_id,
+        source_message_id=request.source_message_id,
+        source=request.source,
+        action_type=result.action_type,
+        priority=result.priority,
+        status=result.status,
+        qualification_score=request.qualification.score,
+        result=result,
+        created_at=now,
+        updated_at=now,
+        completed_at=now,
+        engine_version=request.engine_version,
+    )
+
+
+def expected_action_metadata(action):
+
+    return {
+        "id": str(action.id),
+        "action_type": action.action_type,
+        "priority": action.priority,
+        "status": action.status,
+        "qualification_score": action.qualification_score,
+        "engine_version": action.engine_version,
+    }
+
+
 def mock_persistence_context(
     monkeypatch,
     context,
@@ -271,6 +317,14 @@ def mock_persistence_context(
         engine,
         "get_conversation_context",
         context_mock,
+    )
+
+    monkeypatch.setattr(
+        engine,
+        "persist_selected_action",
+        MagicMock(
+            side_effect=make_persisted_action
+        ),
     )
 
     return context_mock
@@ -1430,7 +1484,7 @@ def test_persist_generation_success(
     )
 
     db.add_all.assert_called_once()
-    db.flush.assert_called_once()
+    assert db.flush.call_count == 2
     db.commit.assert_called_once()
     db.rollback.assert_not_called()
     db.refresh.assert_not_called()
@@ -1497,6 +1551,12 @@ def test_persist_generation_success(
         result.lead_qualification.model_dump(
             mode="json"
         )
+    )
+
+    assert result.ai_action is not None
+
+    expected_metadata["ai_action"] = (
+        expected_action_metadata(result.ai_action)
     )
 
     assert user.metadata_ == expected_metadata
@@ -1979,7 +2039,12 @@ def test_persist_intent_metadata(
 
     assert result.lead_qualification is not None
 
+    assert result.ai_action is not None
+
     assert user_message.metadata_ == {
+        "ai_action": expected_action_metadata(
+            result.ai_action
+        ),
         "intent_detection": expected.model_dump(
             mode="json"
         ),
@@ -2308,7 +2373,7 @@ def test_persist_qualification_engagement(
 
     db.add_all.assert_called_once()
 
-    db.flush.assert_called_once()
+    assert db.flush.call_count == 2
 
     db.commit.assert_called_once()
 
@@ -2633,3 +2698,370 @@ def test_persist_human_assistance_qualification(
     db.commit.assert_called_once()
 
     db.rollback.assert_not_called()
+
+
+
+# --------------------------------------------------
+# DAY 78 - CONVERSATION ACTION INTEGRATION
+# --------------------------------------------------
+
+
+def test_action_transaction_order(
+    db,
+    context,
+    prepared,
+    monkeypatch,
+):
+
+    mock_persistence_context(
+        monkeypatch,
+        context,
+    )
+
+    events = []
+
+    db.add_all.side_effect = (
+        lambda messages: events.append("add")
+    )
+
+    db.flush.side_effect = (
+        lambda: events.append("flush")
+    )
+
+    db.commit.side_effect = (
+        lambda: events.append("commit")
+    )
+
+    def persist(session, selected):
+
+        assert session is db
+
+        events.append("action")
+
+        user, assistant = (
+            db.add_all.call_args.args[0]
+        )
+
+        assert selected.request.source_message_id == user.id
+
+        assert selected.request.conversation_id == (
+            user.conversation_id
+        )
+
+        assert selected.request.organization_id == (
+            context.organization_id
+        )
+
+        assert selected.request.ai_employee_id == (
+            context.employee_id
+        )
+
+        return make_persisted_action(
+            session,
+            selected,
+        )
+
+    engine.persist_selected_action.side_effect = (
+        persist
+    )
+
+    response = engine.persist_conversation_generation(
+        db,
+        prepared,
+    )
+
+    assert events == [
+        "add",
+        "flush",
+        "action",
+        "flush",
+        "commit",
+    ]
+
+    action = response.ai_action
+
+    assert action is not None
+
+    assert action.action_type == "provide_information"
+
+    assert action.status == "completed"
+
+    assert action.qualification_score == 17
+
+    assert action.source_message_id == (
+        response.user_message.id
+    )
+
+    assert response.user_message.metadata[
+        "ai_action"
+    ] == expected_action_metadata(action)
+
+    assert "ai_action" not in (
+        response.assistant_message.metadata
+    )
+
+    assert action.result.external_action_performed is False
+
+    assert action.result.crm_updated is False
+
+    db.rollback.assert_not_called()
+
+
+# --------------------------------------------------
+# ACTION OWNERSHIP AND CLASSIFICATION VALIDATION
+# --------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "field",
+    [
+        "organization_id",
+        "ai_employee_id",
+        "conversation_id",
+        "source_message_id",
+        "qualification_score",
+    ],
+)
+def test_action_rejects_inconsistent_record(
+    db,
+    context,
+    prepared,
+    monkeypatch,
+    field,
+):
+
+    mock_persistence_context(
+        monkeypatch,
+        context,
+    )
+
+    def persist(session, selected):
+
+        action = make_persisted_action(
+            session,
+            selected,
+        )
+
+        if field == "qualification_score":
+
+            value = action.qualification_score + 1
+
+        else:
+
+            value = uuid4()
+
+        return action.model_copy(
+            update={
+                field: value,
+            },
+        )
+
+    engine.persist_selected_action.side_effect = (
+        persist
+    )
+
+    with pytest.raises(
+        engine.ConversationPersistenceError,
+        match="Failed to persist conversation AI action",
+    ):
+
+        engine.persist_conversation_generation(
+            db,
+            prepared,
+        )
+
+    db.rollback.assert_called_once()
+
+    db.commit.assert_not_called()
+
+
+# --------------------------------------------------
+# ACTION PERSISTENCE FAILURE
+# --------------------------------------------------
+
+
+def test_action_persistence_failure_rolls_back(
+    db,
+    context,
+    prepared,
+    monkeypatch,
+):
+
+    mock_persistence_context(
+        monkeypatch,
+        context,
+    )
+
+    engine.persist_selected_action.side_effect = (
+        engine.ActionPersistenceError(
+            "Sensitive details"
+        )
+    )
+
+    with pytest.raises(
+        engine.ConversationPersistenceError,
+        match="Failed to persist conversation AI action",
+    ) as error:
+
+        engine.persist_conversation_generation(
+            db,
+            prepared,
+        )
+
+    assert "Sensitive details" not in str(
+        error.value
+    )
+
+    db.rollback.assert_called_once()
+
+    db.commit.assert_not_called()
+
+
+# --------------------------------------------------
+# ACTION METADATA FLUSH FAILURE
+# --------------------------------------------------
+
+
+def test_action_metadata_flush_failure_rolls_back(
+    db,
+    context,
+    prepared,
+    monkeypatch,
+):
+
+    mock_persistence_context(
+        monkeypatch,
+        context,
+    )
+
+    db.flush.side_effect = [
+        None,
+        RuntimeError(
+            "Sensitive database details"
+        ),
+    ]
+
+    with pytest.raises(
+        engine.ConversationPersistenceError,
+        match="Failed to persist conversation generation",
+    ):
+
+        engine.persist_conversation_generation(
+            db,
+            prepared,
+        )
+
+    engine.persist_selected_action.assert_called_once()
+
+    assert db.flush.call_count == 2
+
+    db.rollback.assert_called_once()
+
+    db.commit.assert_not_called()
+
+
+# --------------------------------------------------
+# FAILED ACTION RESULT HANDLING
+# --------------------------------------------------
+
+
+def test_action_failed_result_is_recorded(
+    db,
+    context,
+    prepared,
+    monkeypatch,
+):
+
+    mock_persistence_context(
+        monkeypatch,
+        context,
+    )
+
+    def persist(session, selected):
+
+        action = make_persisted_action(
+            session,
+            selected,
+        )
+
+        result = action.result.model_copy(
+            update={
+                "status": "failed",
+                "outcome": "execution_failed",
+                "reason_code": "execution_error",
+                "message": (
+                    "Internal action processing failed. "
+                    "No external action or CRM "
+                    "modification was performed."
+                ),
+            },
+        )
+
+        return action.model_copy(
+            update={
+                "status": "failed",
+                "result": result,
+            },
+        )
+
+    engine.persist_selected_action.side_effect = (
+        persist
+    )
+
+    response = engine.persist_conversation_generation(
+        db,
+        prepared,
+    )
+
+    assert response.ai_action is not None
+
+    assert response.ai_action.status == "failed"
+
+    assert response.ai_action.result.outcome == (
+        "execution_failed"
+    )
+
+    assert response.user_message.metadata[
+        "ai_action"
+    ]["status"] == "failed"
+
+    db.commit.assert_called_once()
+
+    db.rollback.assert_not_called()
+
+
+# --------------------------------------------------
+# STALE GENERATION ACTION PROTECTION
+# --------------------------------------------------
+
+
+def test_action_skipped_for_stale_generation(
+    db,
+    context,
+    prepared,
+    monkeypatch,
+):
+
+    mock_persistence_context(
+        monkeypatch,
+        context,
+    )
+
+    context.conversation.updated_at += (
+        timedelta(seconds=1)
+    )
+
+    with pytest.raises(
+        engine.ConversationConflictError
+    ):
+
+        engine.persist_conversation_generation(
+            db,
+            prepared,
+        )
+
+    engine.persist_selected_action.assert_not_called()
+
+    db.commit.assert_not_called()
+
+    db.rollback.assert_called_once()

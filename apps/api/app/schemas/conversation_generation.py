@@ -12,7 +12,7 @@ from pydantic import (
 from app.schemas.llm import LLMUsage
 from app.schemas.intent import IntentDetectionResponse
 from app.schemas.lead_qualification import LeadQualificationResponse
-
+from app.schemas.ai_action import AIActionResponse
 # --------------------------------------------------
 # GENERATION LIMITS
 # --------------------------------------------------
@@ -172,6 +172,7 @@ class ConversationGenerationMetadata(BaseModel):
 # --------------------------------------------------
 
 
+
 class ConversationGenerationResponse(BaseModel):
 
     model_config = ConfigDict(
@@ -186,6 +187,14 @@ class ConversationGenerationResponse(BaseModel):
 
     generation: ConversationGenerationMetadata
 
-    intent_detection: Optional[IntentDetectionResponse] = None
+    intent_detection: Optional[
+        IntentDetectionResponse
+    ] = None
 
-    lead_qualification: Optional[LeadQualificationResponse] = None
+    lead_qualification: Optional[
+        LeadQualificationResponse
+    ] = None
+
+    ai_action: Optional[
+        AIActionResponse
+    ] = None

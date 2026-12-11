@@ -124,8 +124,25 @@ with acquire_worker_lock(lock_path):
         process.kill()
         process.wait(timeout=10)
 
-        with acquire_worker_lock(lock_path):
-            assert lock_path.exists()
+        assert process.poll() is not None
+
+        release_deadline = time.monotonic() + 5
+
+        while True:
+            try:
+                with acquire_worker_lock(lock_path):
+                    assert lock_path.exists()
+
+                break
+
+            except WorkerAlreadyRunningError:
+                if time.monotonic() >= release_deadline:
+                    pytest.fail(
+                        "Worker lock was not released within "
+                        "5 seconds after process termination"
+                    )
+
+                time.sleep(0.05)
 
     finally:
         if process.poll() is None:

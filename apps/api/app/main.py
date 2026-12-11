@@ -16,6 +16,7 @@ from app.api.leads import router as leads_router
 from app.api.follow_ups import router as follow_ups_router
 from app.api.notifications import router as notifications_router
 from app.api.knowledge_base import router as knowledge_base_router
+from app.api.ai_actions import router as ai_actions_router
 app = FastAPI(
     title="MADHU API",
     version="1.0.0",
@@ -36,6 +37,7 @@ app.include_router(follow_ups_router)
 app.include_router(notifications_router)
 app.include_router(worker_health_router)
 app.include_router(knowledge_base_router)
+app.include_router(ai_actions_router)
 @app.get("/")
 def root():
     return {

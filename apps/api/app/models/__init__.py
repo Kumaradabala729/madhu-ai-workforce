@@ -1,3 +1,4 @@
+
 from app.models.ai_employee import AIEmployee
 from app.models.ai_employee_execution import AIEmployeeExecution
 from app.models.conversation import Conversation
@@ -10,6 +11,9 @@ from app.models.lead_activity import LeadActivity
 from app.models.follow_up import FollowUp
 from app.models.notification import Notification
 from app.models.knowledge_entry import KnowledgeEntry
+from app.models.ai_action import AIAction
+
+
 __all__ = [
     "AIEmployee",
     "AIEmployeeExecution",
@@ -23,4 +27,5 @@ __all__ = [
     "FollowUp",
     "Notification",
     "KnowledgeEntry",
+    "AIAction",
 ]
