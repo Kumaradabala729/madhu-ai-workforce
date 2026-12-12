@@ -2291,3 +2291,861 @@ def test_generation_openapi_includes_ai_action():
     assert expected_fields.issubset(
         action_schema["properties"]
     )
+
+# --------------------------------------------------
+# CONTEXT-AWARE HTTP RESPONSE SERIALIZATION
+# --------------------------------------------------
+
+from app.schemas.context_metadata import (
+    ConversationContextMetadata,
+)
+
+from app.schemas.conversation_context import (
+    ConversationContextResolution,
+)
+
+from app.schemas.llm import (
+    LLMAttemptedGeneration,
+)
+
+from app.services.response_safety import (
+    SAFETY_PROVIDER,
+    SAFETY_MODEL,
+)
+
+
+def build_context_http_response(
+    expected_response,
+    content,
+    mode="follow_up",
+):
+
+    context_resolution = None
+
+    generation_data = (
+        expected_response.generation.model_dump()
+    )
+
+    assistant_content = (
+        expected_response.assistant_message.content
+    )
+
+    generated_by_ai = True
+
+    if mode in {
+        "follow_up",
+        "post_generation_safety",
+    }:
+
+        context_resolution = (
+            ConversationContextResolution(
+                original_message=content,
+                retrieval_query="Python course duration",
+                resolution_type="subject_follow_up",
+                resolved_subject="Python",
+                previous_subject="Python",
+                requested_attribute="duration",
+                subject_source="conversation_history",
+                history_messages_used=2,
+            )
+        )
+
+    elif mode == "topic_switch":
+
+        context_resolution = (
+            ConversationContextResolution(
+                original_message=content,
+                retrieval_query="Java course duration",
+                resolution_type="topic_switch",
+                resolved_subject="Java",
+                previous_subject="Python",
+                requested_attribute="duration",
+                subject_source="current_message",
+                history_messages_used=2,
+            )
+        )
+
+    elif mode in {
+        "ambiguous",
+        "unresolved",
+    }:
+
+        context_resolution = (
+            ConversationContextResolution(
+                original_message=content,
+                resolution_type=mode,
+                requested_attribute="duration",
+                history_messages_used=2,
+                requires_clarification=True,
+            )
+        )
+
+        generation_data.update(
+            {
+                "provider": SAFETY_PROVIDER,
+                "model": SAFETY_MODEL,
+                "finish_reason": "stop",
+                "usage": None,
+                "attempted_generation": None,
+            }
+        )
+
+        assistant_content = (
+            "Could you please clarify which course "
+            "or service you are asking about?"
+        )
+
+        generated_by_ai = False
+
+    elif mode == "standalone":
+
+        context_resolution = (
+            ConversationContextResolution(
+                original_message=content,
+                retrieval_query=content,
+                resolution_type="standalone",
+                resolved_subject="Python",
+                requested_attribute="fee",
+                subject_source="current_message",
+                history_messages_used=0,
+            )
+        )
+
+    elif mode == "knowledge_disabled":
+
+        generation_data["knowledge_enabled"] = False
+
+    elif mode == "legacy":
+
+        pass
+
+    else:
+
+        raise ValueError(
+            "Unsupported HTTP test mode"
+        )
+
+    if mode == "post_generation_safety":
+
+        generation_data.update(
+            {
+                "provider": SAFETY_PROVIDER,
+                "model": SAFETY_MODEL,
+                "finish_reason": "stop",
+                "usage": None,
+                "attempted_generation": (
+                    LLMAttemptedGeneration(
+                        provider="mock",
+                        model="test-model",
+                        finish_reason="length",
+                    ).model_dump()
+                ),
+            }
+        )
+
+        assistant_content = (
+            "Please contact the institute staff."
+        )
+
+        generated_by_ai = False
+
+    if context_resolution is not None:
+
+        generation_data["knowledge_enabled"] = True
+
+        generation_data["context_resolution"] = (
+            ConversationContextMetadata.from_resolution(
+                context_resolution
+            ).model_dump()
+        )
+
+    else:
+
+        generation_data["context_resolution"] = None
+
+    generation = type(
+        expected_response.generation
+    ).model_validate(
+        generation_data
+    )
+
+    assistant_metadata = {
+        "generated_by_ai": generated_by_ai,
+        **generation.model_dump(mode="json"),
+    }
+
+    user_message = (
+        expected_response.user_message.model_copy(
+            update={
+                "content": content,
+            }
+        )
+    )
+
+    assistant_message = (
+        expected_response.assistant_message.model_copy(
+            update={
+                "content": assistant_content,
+                "metadata": assistant_metadata,
+            }
+        )
+    )
+
+    return ConversationGenerationResponse.model_validate(
+        {
+            **expected_response.model_dump(),
+            "user_message": user_message.model_dump(),
+            "assistant_message": (
+                assistant_message.model_dump()
+            ),
+            "generation": generation.model_dump(),
+        }
+    )
+
+
+# --------------------------------------------------
+# LEGACY HTTP RESPONSE COMPATIBILITY
+# --------------------------------------------------
+
+
+def test_http_context_default_legacy_response(
+    admin,
+    url,
+    payload,
+    generation_mock,
+    expected_response,
+):
+
+    response = client.post(
+        url,
+        json=payload,
+    )
+
+    assert response.status_code == 201
+
+    data = response.json()
+
+    assert data == expected_response.model_dump(
+        mode="json"
+    )
+
+    assert "context_resolution" not in (
+        data["generation"]
+    )
+
+    assert "context_resolution" not in (
+        data["assistant_message"]["metadata"]
+    )
+
+    assert "attempted_generation" in (
+        data["generation"]
+    )
+
+    assert data["generation"][
+        "attempted_generation"
+    ] is None
+
+    assert "usage" in data["generation"]
+
+    generation_mock.assert_called_once()
+
+    assert "enable_context_resolution" not in (
+        generation_mock.call_args.kwargs
+    )
+
+
+@pytest.mark.parametrize(
+    "mode",
+    [
+        "legacy",
+        "knowledge_disabled",
+    ],
+)
+def test_http_context_disabled_serialization(
+    admin,
+    url,
+    payload,
+    generation_mock,
+    expected_response,
+    mode,
+):
+
+    request_payload = {
+        **payload,
+        "include_knowledge": (
+            mode != "knowledge_disabled"
+        ),
+    }
+
+    expected = build_context_http_response(
+        expected_response,
+        request_payload["content"],
+        mode=mode,
+    )
+
+    generation_mock.return_value = expected
+
+    response = client.post(
+        url,
+        json=request_payload,
+    )
+
+    assert response.status_code == 201
+
+    data = response.json()
+
+    assert data == expected.model_dump(
+        mode="json"
+    )
+
+    assert "context_resolution" not in (
+        data["generation"]
+    )
+
+    assert "context_resolution" not in (
+        data["assistant_message"]["metadata"]
+    )
+
+    assert data["generation"][
+        "knowledge_enabled"
+    ] is request_payload["include_knowledge"]
+
+    assert data["generation"][
+        "attempted_generation"
+    ] is None
+
+    generation_mock.assert_called_once()
+
+
+def test_http_context_explicit_null_omitted(
+    admin,
+    url,
+    payload,
+    generation_mock,
+    expected_response,
+):
+
+    generation = type(
+        expected_response.generation
+    ).model_validate(
+        {
+            **expected_response.generation.model_dump(),
+            "context_resolution": None,
+            "usage": None,
+            "attempted_generation": None,
+        }
+    )
+
+    assistant = (
+        expected_response.assistant_message.model_copy(
+            update={
+                "metadata": {
+                    "generated_by_ai": True,
+                    **generation.model_dump(
+                        mode="json"
+                    ),
+                }
+            }
+        )
+    )
+
+    expected = (
+        ConversationGenerationResponse.model_validate(
+            {
+                **expected_response.model_dump(),
+                "generation": generation.model_dump(),
+                "assistant_message": assistant.model_dump(),
+            }
+        )
+    )
+
+    generation_mock.return_value = expected
+
+    response = client.post(
+        url,
+        json=payload,
+    )
+
+    assert response.status_code == 201
+
+    data = response.json()
+
+    assert "context_resolution" not in (
+        data["generation"]
+    )
+
+    assert "context_resolution" not in (
+        data["assistant_message"]["metadata"]
+    )
+
+    assert data["generation"]["usage"] is None
+
+    assert data["generation"][
+        "attempted_generation"
+    ] is None
+
+    assert data["assistant_message"]["metadata"][
+        "usage"
+    ] is None
+
+
+# --------------------------------------------------
+# ENABLED CONTEXT HTTP SERIALIZATION
+# --------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "mode,content,subject,previous_subject,attribute",
+    [
+        (
+            "follow_up",
+            "How long is it?",
+            "Python",
+            "Python",
+            "duration",
+        ),
+        (
+            "topic_switch",
+            "What about Java?",
+            "Java",
+            "Python",
+            "duration",
+        ),
+        (
+            "standalone",
+            "What is the Python course fee?",
+            "Python",
+            None,
+            "fee",
+        ),
+    ],
+)
+def test_http_context_enabled_serialization(
+    admin,
+    url,
+    payload,
+    generation_mock,
+    expected_response,
+    mode,
+    content,
+    subject,
+    previous_subject,
+    attribute,
+):
+
+    expected = build_context_http_response(
+        expected_response,
+        content,
+        mode=mode,
+    )
+
+    generation_mock.return_value = expected
+
+    response = client.post(
+        url,
+        json={
+            **payload,
+            "content": content,
+        },
+    )
+
+    assert response.status_code == 201
+
+    data = response.json()
+
+    assert data == expected.model_dump(
+        mode="json"
+    )
+
+    metadata = data["generation"][
+        "context_resolution"
+    ]
+
+    assert metadata["version"] == "1.0.0"
+
+    assert metadata["resolved_subject"] == subject
+
+    assert metadata["previous_subject"] == (
+        previous_subject
+    )
+
+    assert metadata["requested_attribute"] == (
+        attribute
+    )
+
+    assert metadata["requires_clarification"] is False
+
+    assert data["user_message"]["content"] == content
+
+    assert data["assistant_message"]["metadata"][
+        "context_resolution"
+    ] == metadata
+
+    assert data["assistant_message"]["metadata"][
+        "generated_by_ai"
+    ] is True
+
+    assert "context_resolution" not in (
+        data["user_message"]["metadata"] or {}
+    )
+
+    assert "enable_context_resolution" not in (
+        generation_mock.call_args.kwargs
+    )
+
+    generation_mock.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    "mode",
+    [
+        "ambiguous",
+        "unresolved",
+    ],
+)
+def test_http_context_clarification_serialization(
+    admin,
+    url,
+    payload,
+    generation_mock,
+    expected_response,
+    mode,
+):
+
+    content = "How long is it?"
+
+    expected = build_context_http_response(
+        expected_response,
+        content,
+        mode=mode,
+    )
+
+    generation_mock.return_value = expected
+
+    response = client.post(
+        url,
+        json={
+            **payload,
+            "content": content,
+        },
+    )
+
+    assert response.status_code == 201
+
+    data = response.json()
+
+    generation = data["generation"]
+
+    metadata = generation["context_resolution"]
+
+    assert metadata["resolution_type"] == mode
+
+    assert metadata["requires_clarification"] is True
+
+    assert metadata["resolved_subject"] is None
+
+    assert generation["provider"] == SAFETY_PROVIDER
+
+    assert generation["model"] == SAFETY_MODEL
+
+    assert generation["usage"] is None
+
+    assert generation["attempted_generation"] is None
+
+    assistant_metadata = (
+        data["assistant_message"]["metadata"]
+    )
+
+    assert assistant_metadata[
+        "generated_by_ai"
+    ] is False
+
+    assert assistant_metadata[
+        "context_resolution"
+    ] == metadata
+
+    assert data["user_message"]["content"] == content
+
+    assert data["assistant_message"]["content"] == (
+        expected.assistant_message.content
+    )
+
+    generation_mock.assert_called_once()
+
+
+def test_http_context_post_generation_safety(
+    admin,
+    url,
+    payload,
+    generation_mock,
+    expected_response,
+):
+
+    content = "How long is it?"
+
+    expected = build_context_http_response(
+        expected_response,
+        content,
+        mode="post_generation_safety",
+    )
+
+    generation_mock.return_value = expected
+
+    response = client.post(
+        url,
+        json={
+            **payload,
+            "content": content,
+        },
+    )
+
+    assert response.status_code == 201
+
+    data = response.json()
+
+    generation = data["generation"]
+
+    assert generation["provider"] == SAFETY_PROVIDER
+
+    assert generation["usage"] is None
+
+    attempted = generation["attempted_generation"]
+
+    assert attempted["provider"] == "mock"
+
+    assert attempted["model"] == "test-model"
+
+    assert attempted["finish_reason"] == "length"
+
+    assert generation["context_resolution"][
+        "resolved_subject"
+    ] == "Python"
+
+    assert generation["context_resolution"][
+        "requires_clarification"
+    ] is False
+
+    assistant_metadata = (
+        data["assistant_message"]["metadata"]
+    )
+
+    assert assistant_metadata[
+        "generated_by_ai"
+    ] is False
+
+    assert assistant_metadata[
+        "attempted_generation"
+    ] == attempted
+
+    assert assistant_metadata[
+        "context_resolution"
+    ] == generation["context_resolution"]
+
+
+# --------------------------------------------------
+# COMPACT METADATA AND INTERNAL DATA PROTECTION
+# --------------------------------------------------
+
+
+def test_http_context_metadata_is_compact(
+    admin,
+    url,
+    payload,
+    generation_mock,
+    expected_response,
+):
+
+    content = "How long is it?"
+
+    generation_mock.return_value = (
+        build_context_http_response(
+            expected_response,
+            content,
+        )
+    )
+
+    response = client.post(
+        url,
+        json={
+            **payload,
+            "content": content,
+        },
+    )
+
+    assert response.status_code == 201
+
+    data = response.json()
+
+    metadata = data["generation"][
+        "context_resolution"
+    ]
+
+    assert set(metadata) == {
+        "version",
+        "resolution_type",
+        "resolved_subject",
+        "previous_subject",
+        "requested_attribute",
+        "subject_source",
+        "history_messages_used",
+        "requires_clarification",
+    }
+
+    forbidden_fields = {
+        "original_message",
+        "retrieval_query",
+        "history",
+        "knowledge_results",
+        "system_prompt",
+        "provider_request",
+        "api_key",
+    }
+
+    assert forbidden_fields.isdisjoint(
+        metadata
+    )
+
+    assert data["assistant_message"]["metadata"][
+        "context_resolution"
+    ] == metadata
+
+
+# --------------------------------------------------
+# CLIENT-SUPPLIED CONTEXT INJECTION PROTECTION
+# --------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        (
+            "enable_context_resolution",
+            True,
+        ),
+        (
+            "enable_context_resolution",
+            False,
+        ),
+        (
+            "context_resolution",
+            {
+                "resolved_subject": "Java",
+            },
+        ),
+        (
+            "resolved_subject",
+            "Java",
+        ),
+        (
+            "retrieval_query",
+            "Java course fee",
+        ),
+        (
+            "resolved_contexts",
+            [],
+        ),
+    ],
+)
+def test_http_context_rejects_client_injection(
+    admin,
+    url,
+    payload,
+    generation_mock,
+    field,
+    value,
+):
+
+    response = client.post(
+        url,
+        json={
+            **payload,
+            field: value,
+        },
+    )
+
+    assert response.status_code == 422
+
+    errors = response.json()["detail"]
+
+    assert any(
+        error["type"] == "extra_forbidden"
+        and error["loc"][-1] == field
+        for error in errors
+    )
+
+    generation_mock.assert_not_called()
+
+
+# --------------------------------------------------
+# OPENAPI RESPONSE CONTRACT
+# --------------------------------------------------
+
+
+def test_http_context_openapi_contract(
+    admin,
+):
+
+    response = client.get(
+        "/openapi.json"
+    )
+
+    assert response.status_code == 200
+
+    schemas = response.json()[
+        "components"
+    ]["schemas"]
+
+    generation_schema = schemas[
+        "ConversationGenerationMetadata"
+    ]
+
+    properties = generation_schema[
+        "properties"
+    ]
+
+    assert {
+        "provider",
+        "model",
+        "finish_reason",
+        "usage",
+        "attempted_generation",
+        "history_messages_used",
+        "knowledge_enabled",
+        "context_resolution",
+    }.issubset(properties)
+
+    assert "context_resolution" not in (
+        generation_schema.get("required", [])
+    )
+
+    context_schema = schemas[
+        "ConversationContextMetadata"
+    ]
+
+    assert "resolved_subject" in (
+        context_schema["properties"]
+    )
+
+    assert "requires_clarification" in (
+        context_schema["properties"]
+    )
+
+    assert "retrieval_query" not in (
+        context_schema["properties"]
+    )
+
+    request_schema = schemas[
+        "ConversationGenerationRequest"
+    ]
+
+    assert "enable_context_resolution" not in (
+        request_schema["properties"]
+    )
+
+    assert "context_resolution" not in (
+        request_schema["properties"]
+    )
+
+    assert request_schema[
+        "additionalProperties"
+    ] is False

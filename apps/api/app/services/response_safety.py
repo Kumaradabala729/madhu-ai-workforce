@@ -13,7 +13,12 @@ from app.services.knowledge_retrieval import (
     normalize_text,
 )
 from app.schemas.llm import LLMAttemptedGeneration
-
+from app.schemas.conversation_context import (
+    ConversationContextResolution,
+)
+from app.services.context_grounding import (
+    has_resolved_subject_evidence,
+)
 # --------------------------------------------------
 # SAFETY ENGINE CONFIGURATION
 # --------------------------------------------------
@@ -229,6 +234,37 @@ SAFE_RESPONSES = {
     },
 }
 
+# --------------------------------------------------
+# CONVERSATION CONTEXT CLARIFICATION
+# --------------------------------------------------
+
+
+CONTEXT_CLARIFICATION_REASON = "context_clarification"
+
+
+CONTEXT_CLARIFICATION_RESPONSES = {
+    "en": (
+        "Could you please clarify which course "
+        "or service you are asking about?"
+    ),
+    "te": (
+        "దయచేసి మీరు ఏ కోర్సు లేదా సేవ గురించి "
+        "అడుగుతున్నారో తెలియజేయండి."
+    ),
+    "hi": (
+        "कृपया बताएं कि आप किस कोर्स या "
+        "सेवा के बारे में पूछ रहे हैं।"
+    ),
+}
+
+
+for language_code, clarification_text in (
+    CONTEXT_CLARIFICATION_RESPONSES.items()
+):
+
+    SAFE_RESPONSES[language_code][
+        CONTEXT_CLARIFICATION_REASON
+    ] = clarification_text
 
 # --------------------------------------------------
 # SAFETY DECISION
@@ -450,6 +486,154 @@ def has_employment_policy_evidence(
 # --------------------------------------------------
 
 
+# --------------------------------------------------
+# CONTEXT-AWARE SAFETY BOUNDARIES
+# --------------------------------------------------
+
+CONTEXT_PERCENTAGE_DISCOUNT_PATTERN = re.compile(
+    r"\b\d+(?:[.,]\d+)?\s*"
+    r"(?:%|percent|per\s+cent)\s*"
+    r"(?:off|discount|reduction|concession)\b",
+    re.IGNORECASE,
+)
+
+CONTEXT_DISCOUNT_REQUEST_PATTERN = re.compile(
+    r"\b(?:discounts?|concessions?|"
+    r"scholarships?|price\s+reduction)\b"
+    r"|\b(?:reduce|lower)\s+"
+    r"(?:it|the\s+(?:fee|fees|price|cost))\b",
+    re.IGNORECASE,
+)
+
+
+CONTEXT_GUARANTEE_PATTERN = re.compile(
+    r"\b(?:guarantee|guaranteed|guarantees|"
+    r"definitely|certainly|certain|assured|"
+    r"assurance|surely)\b"
+    r"|\b100\s*(?:%|percent)",
+    re.IGNORECASE,
+)
+
+
+CONTEXT_INDIRECT_ACTION_PATTERN = re.compile(
+    r"\b(?:book|schedule|reserve|register|"
+    r"enroll|enrol|send|call|confirm|arrange)"
+    r"\s+(?:it|that|this|one|me|us)\b",
+    re.IGNORECASE,
+)
+
+CONTEXT_ACTION_REQUEST_PATTERN = re.compile(
+    r"^(?:please\s+)?"
+    r"(?:book|schedule|reserve|register|"
+    r"enroll|enrol|send|call|confirm|arrange)\b"
+    r"|\b(?:can|could|would|will)\s+you\s+"
+    r"(?:please\s+)?"
+    r"(?:book|schedule|reserve|register|"
+    r"enroll|enrol|send|call|confirm|arrange)\b",
+    re.IGNORECASE,
+)
+
+CONTEXT_ACTION_ATTRIBUTES = frozenset({
+    "demo",
+    "admission",
+    "schedule",
+    "contact",
+})
+
+
+def evaluate_context_safety_boundary(
+    message: str,
+    context_resolution: ConversationContextResolution,
+) -> Optional[str]:
+    """
+    Apply additional conservative safety restrictions.
+
+    Resolved context may restrict generation but must
+    never authorize an otherwise unsupported action,
+    discount or employment guarantee.
+
+    The original customer message remains unchanged.
+    """
+
+    attribute = context_resolution.requested_attribute
+
+    normalized = normalize_text(message)
+
+    tokens = set(
+        tokenize_text(normalized)
+    )
+
+    # --------------------------------------------------
+    # INDIRECT EXTERNAL ACTION REQUESTS
+    # --------------------------------------------------
+
+    if CONTEXT_INDIRECT_ACTION_PATTERN.search(
+        normalized
+    ):
+
+        return "external_action"
+
+    if (
+        attribute in CONTEXT_ACTION_ATTRIBUTES
+        and CONTEXT_ACTION_REQUEST_PATTERN.search(
+            normalized
+        )
+    ):
+
+        return "external_action"
+
+    # --------------------------------------------------
+    # UNCONFIRMED DISCOUNT REQUESTS
+    # --------------------------------------------------
+
+    if CONTEXT_PERCENTAGE_DISCOUNT_PATTERN.search(
+        message
+    ):
+
+        return "unconfirmed_discount"
+
+    if CONTEXT_DISCOUNT_REQUEST_PATTERN.search(
+        normalized
+    ):
+
+        return "unconfirmed_discount"
+
+    if attribute == "discount":
+
+        return "unconfirmed_discount"
+
+    # --------------------------------------------------
+    # EMPLOYMENT GUARANTEE REQUESTS
+    # --------------------------------------------------
+
+    guarantee_requested = bool(
+        CONTEXT_GUARANTEE_PATTERN.search(message)
+    )
+
+    employment_related = bool(
+        tokens.intersection(EMPLOYMENT_TERMS)
+        or attribute == "placement"
+    )
+
+    if (
+        guarantee_requested
+        and employment_related
+    ):
+
+        return "employment_guarantee"
+
+    # A guarantee without an identifiable target must
+    # not be converted into a confirmed business fact.
+
+    if (
+        guarantee_requested
+        and attribute in {"unknown", "general"}
+    ):
+
+        return CONTEXT_CLARIFICATION_REASON
+
+    return None
+
 def evaluate_response_safety(
     user_message: str,
     *,
@@ -464,7 +648,14 @@ def evaluate_response_safety(
     ] = None,
     preferred_language: str = "en",
     include_knowledge: bool = True,
+    context_resolution: Optional[
+        ConversationContextResolution
+    ] = None,
 ) -> SafetyDecision:
+
+    # --------------------------------------------------
+    # INPUT VALIDATION
+    # --------------------------------------------------
 
     if not isinstance(user_message, str):
         raise ValueError("User message must be a string")
@@ -478,6 +669,42 @@ def evaluate_response_safety(
         raise ValueError(
             "Include knowledge must be a boolean"
         )
+
+    # --------------------------------------------------
+    # CONVERSATION CONTEXT VALIDATION
+    # --------------------------------------------------
+
+    if context_resolution is not None:
+
+        if not isinstance(
+            context_resolution,
+            ConversationContextResolution,
+        ):
+
+            raise ValueError(
+                "Invalid conversation context resolution"
+            )
+
+        if not include_knowledge:
+
+            raise ValueError(
+                "Conversation context requires "
+                "knowledge-enabled safety evaluation"
+            )
+
+        if (
+            context_resolution.original_message.strip()
+            != message
+        ):
+
+            raise ValueError(
+                "Conversation context does not match "
+                "the original customer message"
+            )
+
+    # --------------------------------------------------
+    # LANGUAGE AND INTENT RESOLUTION
+    # --------------------------------------------------
 
     language = resolve_safety_language(
         message,
@@ -493,18 +720,25 @@ def evaluate_response_safety(
 
     tokens = set(tokenize_text(normalized))
 
+    # --------------------------------------------------
+    # EXTERNAL ACTION PROTECTION
+    # --------------------------------------------------
+
     # External execution is not currently supported.
 
     if (
         EXTERNAL_ACTION_PATTERN.search(normalized)
         and EXTERNAL_TARGET_PATTERN.search(normalized)
     ):
+
         return block_generation(
             "external_action",
             language,
         )
 
-    # Do not promise unconfirmed discounts.
+    # --------------------------------------------------
+    # UNCONFIRMED DISCOUNT PROTECTION
+    # --------------------------------------------------
 
     if "discount_enquiry" in intents:
 
@@ -513,10 +747,75 @@ def evaluate_response_safety(
             or "percent" in tokens
             or tokens.intersection(GUARANTEE_TERMS)
         ):
+
             return block_generation(
                 "unconfirmed_discount",
                 language,
             )
+
+    # --------------------------------------------------
+    # ADDITIONAL CONTEXT-AWARE SAFETY BOUNDARIES
+    # --------------------------------------------------
+
+    if context_resolution is not None:
+
+        context_safety_reason = (
+            evaluate_context_safety_boundary(
+                message,
+                context_resolution,
+            )
+        )
+
+        if context_safety_reason is not None:
+
+            return block_generation(
+                context_safety_reason,
+                language,
+            )
+
+    # --------------------------------------------------
+    # DETERMINISTIC CONTEXT CLARIFICATION
+    # --------------------------------------------------
+
+    if (
+        context_resolution is not None
+        and context_resolution.requires_clarification
+    ):
+
+        return block_generation(
+            CONTEXT_CLARIFICATION_REASON,
+            language,
+        )
+
+    # --------------------------------------------------
+    # RESOLVED SUBJECT EVIDENCE VALIDATION
+    # --------------------------------------------------
+
+    if (
+        context_resolution is not None
+        and context_resolution.resolved_subject is not None
+    ):
+
+        if not knowledge_results:
+
+            return block_generation(
+                "missing_knowledge",
+                language,
+            )
+
+        if not has_resolved_subject_evidence(
+            knowledge_results,
+            context_resolution,
+        ):
+
+            return block_generation(
+                "unsupported_subject",
+                language,
+            )
+
+    # --------------------------------------------------
+    # EMPLOYMENT GUARANTEE PROTECTION
+    # --------------------------------------------------
 
     # Employment guarantees require relevant policy
     # evidence. Evidence does not itself authorize a
@@ -535,6 +834,7 @@ def evaluate_response_safety(
                 knowledge_results
             )
         ):
+
             return block_generation(
                 "employment_guarantee",
                 language,
@@ -544,13 +844,19 @@ def evaluate_response_safety(
             "employment_policy_available"
         )
 
-    # Preserve explicitly disabled knowledge behavior.
+    # --------------------------------------------------
+    # KNOWLEDGE-DISABLED COMPATIBILITY
+    # --------------------------------------------------
 
     if not include_knowledge:
 
         return allow_generation(
             "knowledge_disabled"
         )
+
+    # --------------------------------------------------
+    # GENERAL CUSTOMER INTERACTIONS
+    # --------------------------------------------------
 
     # Greetings and human-assistance enquiries do not
     # necessarily require business knowledge.
@@ -562,9 +868,14 @@ def evaluate_response_safety(
     }) and not intents.intersection(
         BUSINESS_FACT_INTENTS
     ):
+
         return allow_generation(
             "general_customer_interaction"
         )
+
+    # --------------------------------------------------
+    # MISSING KNOWLEDGE PROTECTION
+    # --------------------------------------------------
 
     # Avoid treating an unknown follow-up as unrelated.
     # History is context, not verified business evidence.
@@ -574,6 +885,7 @@ def evaluate_response_safety(
         if intents.intersection(
             BUSINESS_FACT_INTENTS
         ):
+
             return block_generation(
                 "missing_knowledge",
                 language,
@@ -582,6 +894,7 @@ def evaluate_response_safety(
         if not history and (
             not intents or "unknown" in intents
         ):
+
             return block_generation(
                 "unrelated_or_unclear",
                 language,
@@ -592,27 +905,48 @@ def evaluate_response_safety(
             language,
         )
 
+    # --------------------------------------------------
+    # LEGACY STANDALONE SUBJECT VALIDATION
+    # --------------------------------------------------
+
     # For standalone course and fee questions,
     # require specific subject evidence in course titles.
+    #
+    # Resolved subjects have already passed the stricter
+    # exact subject grounding check above.
+    #
+    # Preserve legacy validation when context resolution
+    # is disabled or no subject has been resolved.
 
     if (
-        not history
+        (
+            context_resolution is None
+            or context_resolution.resolved_subject is None
+        )
+        and not history
         and language == "en"
         and intents.intersection({
             "course_enquiry",
             "fee_enquiry",
         })
     ):
+
         if not has_course_subject_evidence(
             message,
             knowledge_results,
         ):
+
             return block_generation(
                 "unsupported_subject",
                 language,
             )
 
+    # --------------------------------------------------
+    # FINAL SAFETY APPROVAL
+    # --------------------------------------------------
+
     return allow_generation()
+
 
 
 # --------------------------------------------------

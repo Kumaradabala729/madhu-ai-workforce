@@ -7,6 +7,7 @@ from pydantic import (
     ConfigDict,
     Field,
     field_validator,
+    model_serializer,
 )
 
 from app.schemas.llm import LLMUsage
@@ -14,6 +15,9 @@ from app.schemas.intent import IntentDetectionResponse
 from app.schemas.lead_qualification import LeadQualificationResponse
 from app.schemas.ai_action import AIActionResponse
 from app.schemas.llm import LLMAttemptedGeneration
+from app.schemas.context_metadata import (
+    ConversationContextMetadata,
+)
 # --------------------------------------------------
 # GENERATION LIMITS
 # --------------------------------------------------
@@ -110,6 +114,7 @@ class GeneratedMessageResponse(BaseModel):
 # --------------------------------------------------
 
 
+
 class ConversationGenerationMetadata(BaseModel):
 
     model_config = ConfigDict(
@@ -133,6 +138,7 @@ class ConversationGenerationMetadata(BaseModel):
     )
 
     usage: Optional[LLMUsage] = None
+
     attempted_generation: Optional[
         LLMAttemptedGeneration
     ] = None
@@ -146,6 +152,10 @@ class ConversationGenerationMetadata(BaseModel):
     knowledge_enabled: bool = Field(
         strict=True,
     )
+
+    context_resolution: Optional[
+        ConversationContextMetadata
+    ] = None
 
     @field_validator(
         "provider",
@@ -164,11 +174,38 @@ class ConversationGenerationMetadata(BaseModel):
         normalized = value.strip()
 
         if not normalized:
+
             raise ValueError(
                 "Generation metadata cannot be empty"
             )
 
         return normalized
+
+    @model_serializer(mode="wrap")
+    def serialize_generation_metadata(
+        self,
+        handler,
+    ):
+        """
+        Preserve legacy generation metadata when
+        conversation context resolution is disabled.
+
+        Only the new optional context field is omitted
+        when unavailable. Existing nullable metadata
+        fields retain their original serialization.
+        """
+
+        payload = handler(self)
+
+        if self.context_resolution is None:
+
+            payload.pop(
+                "context_resolution",
+                None,
+            )
+
+        return payload
+
 
 
 # --------------------------------------------------

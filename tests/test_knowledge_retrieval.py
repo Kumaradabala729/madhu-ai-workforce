@@ -1627,3 +1627,432 @@ def test_complete_pipeline_handles_no_relevant_knowledge():
 
     assert results == []
     assert build_knowledge_context(results) == ""
+
+# --------------------------------------------------
+# PERMANENT PROMPT EVIDENCE ALIGNMENT TESTS
+# --------------------------------------------------
+
+
+def test_prompt_evidence_all_references_included():
+
+    first = make_result(
+        entry_id=uuid4(),
+        content="Python course fee is INR 15000.",
+    )
+
+    second = make_result(
+        entry_id=uuid4(),
+        content="Python course duration is three months.",
+    )
+
+    results = [first, second]
+
+    included = []
+
+    context = build_knowledge_context(
+        results,
+        included_results=included,
+    )
+
+    assert included == results
+
+    assert str(first.entry_id) in context
+
+    assert str(second.entry_id) in context
+
+    assert first.content in context
+
+    assert second.content in context
+
+
+def test_prompt_evidence_oversized_reference_excluded():
+
+    oversized = make_result(
+        entry_id=uuid4(),
+        content="X" * MAX_CONTEXT_LENGTH,
+    )
+
+    valid = make_result(
+        entry_id=uuid4(),
+        content="Python course duration is three months.",
+    )
+
+    included = []
+
+    context = build_knowledge_context(
+        [oversized, valid],
+        included_results=included,
+    )
+
+    assert included == [valid]
+
+    assert str(oversized.entry_id) not in context
+
+    assert str(valid.entry_id) in context
+
+    assert valid.content in context
+
+
+def test_prompt_evidence_all_references_oversized():
+
+    results = [
+        make_result(
+            entry_id=uuid4(),
+            content="X" * MAX_CONTEXT_LENGTH,
+        ),
+        make_result(
+            entry_id=uuid4(),
+            content="Y" * MAX_CONTEXT_LENGTH,
+        ),
+    ]
+
+    included = []
+
+    context = build_knowledge_context(
+        results,
+        included_results=included,
+    )
+
+    assert context == ""
+
+    assert included == []
+
+
+def test_prompt_evidence_header_budget():
+
+    included = []
+
+    context = build_knowledge_context(
+        [make_result()],
+        max_chars=1,
+        included_results=included,
+    )
+
+    assert context == ""
+
+    assert included == []
+
+
+def test_prompt_evidence_empty_results():
+
+    included = []
+
+    context = build_knowledge_context(
+        [],
+        included_results=included,
+    )
+
+    assert context == ""
+
+    assert included == []
+
+
+def test_prompt_evidence_legacy_compatibility():
+
+    results = [
+        make_result(entry_id=uuid4()),
+        make_result(entry_id=uuid4()),
+    ]
+
+    included = []
+
+    legacy = build_knowledge_context(
+        results
+    )
+
+    collected = build_knowledge_context(
+        results,
+        included_results=included,
+    )
+
+    assert collected == legacy
+
+    assert included == results
+
+
+def test_prompt_evidence_exact_character_boundary():
+
+    reference = make_result(
+        entry_id=uuid4()
+    )
+
+    expected = build_knowledge_context(
+        [reference]
+    )
+
+    included = []
+
+    actual = build_knowledge_context(
+        [reference],
+        max_chars=len(expected),
+        included_results=included,
+    )
+
+    assert actual == expected
+
+    assert included == [reference]
+
+    assert len(actual) == len(expected)
+
+
+def test_prompt_evidence_one_character_below_boundary():
+
+    reference = make_result(
+        entry_id=uuid4()
+    )
+
+    complete = build_knowledge_context(
+        [reference]
+    )
+
+    included = []
+
+    actual = build_knowledge_context(
+        [reference],
+        max_chars=len(complete) - 1,
+        included_results=included,
+    )
+
+    assert actual == ""
+
+    assert included == []
+
+
+@pytest.mark.parametrize(
+    "max_chars",
+    [
+        1,
+        MAX_CONTEXT_LENGTH,
+    ],
+)
+def test_prompt_evidence_mixed_organizations_atomic(
+    max_chars,
+):
+
+    first = make_result(
+        entry_id=uuid4()
+    )
+
+    foreign = make_result(
+        entry_id=uuid4(),
+        organization_id=uuid4(),
+    )
+
+    included = []
+
+    with pytest.raises(ValueError):
+
+        build_knowledge_context(
+            [first, foreign],
+            max_chars=max_chars,
+            included_results=included,
+        )
+
+    assert included == []
+
+
+@pytest.mark.parametrize(
+    "invalid_collector",
+    [
+        (),
+        {},
+        "invalid",
+        123,
+        True,
+    ],
+)
+def test_prompt_evidence_invalid_collector(
+    invalid_collector,
+):
+
+    with pytest.raises(ValueError):
+
+        build_knowledge_context(
+            [make_result()],
+            included_results=invalid_collector,
+        )
+
+
+def test_prompt_evidence_nonempty_collector():
+
+    existing = make_result(
+        entry_id=uuid4()
+    )
+
+    included = [existing]
+
+    with pytest.raises(ValueError):
+
+        build_knowledge_context(
+            [make_result(entry_id=uuid4())],
+            included_results=included,
+        )
+
+    assert included == [existing]
+
+
+def test_prompt_evidence_collector_alias_rejected():
+
+    results = []
+
+    with pytest.raises(ValueError):
+
+        build_knowledge_context(
+            results,
+            included_results=results,
+        )
+
+    assert results == []
+
+
+def test_prompt_evidence_preserves_reference_order():
+
+    first = make_result(
+        entry_id=uuid4(),
+        content="First verified reference.",
+    )
+
+    oversized = make_result(
+        entry_id=uuid4(),
+        content="X" * MAX_CONTEXT_LENGTH,
+    )
+
+    last = make_result(
+        entry_id=uuid4(),
+        content="Last verified reference.",
+    )
+
+    results = [first, oversized, last]
+
+    original = list(results)
+
+    included = []
+
+    context = build_knowledge_context(
+        results,
+        included_results=included,
+    )
+
+    assert included == [first, last]
+
+    assert results == original
+
+    assert context.index(
+        str(first.entry_id)
+    ) < context.index(
+        str(last.entry_id)
+    )
+
+    assert str(oversized.entry_id) not in context
+
+
+@pytest.mark.parametrize(
+    "invalid_result",
+    [
+        None,
+        {},
+        "invalid",
+        123,
+    ],
+)
+def test_prompt_evidence_invalid_result_atomic(
+    invalid_result,
+):
+
+    valid = make_result(
+        entry_id=uuid4()
+    )
+
+    included = []
+
+    with pytest.raises(ValueError):
+
+        build_knowledge_context(
+            [valid, invalid_result],
+            included_results=included,
+        )
+
+    assert included == []
+
+
+def test_prompt_evidence_total_budget_alignment():
+
+    first = make_result(
+        entry_id=uuid4(),
+        content="First verified reference.",
+    )
+
+    second = make_result(
+        entry_id=uuid4(),
+        content="Second verified reference.",
+    )
+
+    budget = len(
+        build_knowledge_context([first])
+    )
+
+    included = []
+
+    context = build_knowledge_context(
+        [first, second],
+        max_chars=budget,
+        included_results=included,
+    )
+
+    assert len(context) <= budget
+
+    assert included == [first]
+
+    assert str(first.entry_id) in context
+
+    assert str(second.entry_id) not in context
+
+
+def test_prompt_evidence_unicode_alignment():
+
+    reference = make_result(
+        entry_id=uuid4(),
+        content="Python కోర్సు వ్యవధి మూడు నెలలు.",
+        language="te",
+    )
+
+    included = []
+
+    context = build_knowledge_context(
+        [reference],
+        included_results=included,
+    )
+
+    assert included == [reference]
+
+    assert reference.content in context
+
+    assert str(reference.entry_id) in context
+
+
+def test_prompt_evidence_deterministic_collection():
+
+    results = [
+        make_result(entry_id=uuid4()),
+        make_result(entry_id=uuid4()),
+    ]
+
+    first_included = []
+
+    second_included = []
+
+    first_context = build_knowledge_context(
+        results,
+        included_results=first_included,
+    )
+
+    second_context = build_knowledge_context(
+        results,
+        included_results=second_included,
+    )
+
+    assert first_context == second_context
+
+    assert first_included == second_included
+
+    assert first_included == results

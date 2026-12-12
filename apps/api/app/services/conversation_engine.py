@@ -53,8 +53,12 @@ from app.services.action_persistence import (
     ActionPersistenceError,
     persist_selected_action,
 )
-
-
+from app.schemas.conversation_context import (
+    ConversationContextResolution,
+)
+from app.schemas.context_metadata import (
+    ConversationContextMetadata,
+)
 logger = logging.getLogger(__name__)
 
 
@@ -598,7 +602,9 @@ class PreparedConversationGeneration:
     knowledge_enabled: bool
 
     intent_detection: Optional[IntentDetectionResponse] = None
-
+    context_resolution: Optional[
+        ConversationContextResolution
+    ] = None
 
 # --------------------------------------------------
 # CONVERSATION RESPONSE GENERATION
@@ -613,9 +619,12 @@ def prepare_conversation_generation(
     request: ConversationGenerationRequest,
     *,
     service: Optional[LLMService] = None,
+    enable_context_resolution: bool = False,
 ) -> PreparedConversationGeneration:
     """
     Generate an AI response without persisting messages.
+
+    Context resolution is explicitly opt-in.
 
     The caller must authorize organization access.
 
@@ -624,6 +633,16 @@ def prepare_conversation_generation(
 
     The caller owns transaction management.
     """
+
+    # --------------------------------------------------
+    # INPUT VALIDATION
+    # --------------------------------------------------
+
+    if type(enable_context_resolution) is not bool:
+
+        raise ConversationValidationError(
+            "Enable context resolution must be a boolean"
+        )
 
     organization_uuid = validate_uuid(
         organization_id,
@@ -644,6 +663,7 @@ def prepare_conversation_generation(
         request,
         ConversationGenerationRequest,
     ):
+
         raise ConversationValidationError(
             "A validated generation request is required"
         )
@@ -652,6 +672,7 @@ def prepare_conversation_generation(
     # instances may have been modified after creation.
 
     try:
+
         validated_request = (
             ConversationGenerationRequest.model_validate(
                 request.model_dump()
@@ -659,9 +680,14 @@ def prepare_conversation_generation(
         )
 
     except ValueError:
+
         raise ConversationValidationError(
             "Invalid conversation generation request"
         ) from None
+
+    # --------------------------------------------------
+    # ORGANIZATION AND CONVERSATION VALIDATION
+    # --------------------------------------------------
 
     conversation, employee = (
         get_conversation_context(
@@ -676,21 +702,28 @@ def prepare_conversation_generation(
     original_updated_at = conversation.updated_at
 
     if (
-        not isinstance(original_updated_at, datetime)
+        not isinstance(
+            original_updated_at,
+            datetime,
+        )
         or original_updated_at.utcoffset() is None
     ):
+
         raise ConversationStateError(
             "Invalid conversation update timestamp"
         )
 
-    # Detect customer intent after validating
-    # organization, employee and conversation context.
+    # --------------------------------------------------
+    # ORIGINAL CUSTOMER INTENT
+    # --------------------------------------------------
 
     intent_detection = detect_intent(
         validated_request.content
     )
 
-    # Retrieve recent conversation history.
+    # --------------------------------------------------
+    # CONVERSATION HISTORY
+    # --------------------------------------------------
 
     history = retrieve_conversation_history(
         db,
@@ -700,31 +733,153 @@ def prepare_conversation_generation(
         history_limit=validated_request.history_limit,
     )
 
-    # Generate the response using the existing
-    # LLM service and institute knowledge retrieval.
+    # --------------------------------------------------
+    # CONTEXT RESOLUTION CONFIGURATION
+    # --------------------------------------------------
 
-    response = generate_employee_response(
-        db,
-        employee,
-        validated_request.content,
-        history=history,
-        include_knowledge=(
-            validated_request.include_knowledge
-        ),
-        knowledge_limit=(
-            validated_request.knowledge_limit
-        ),
-        service=service,
-        intent_detection=intent_detection,
+    context_enabled = (
+        enable_context_resolution
+        and validated_request.include_knowledge
     )
 
+    resolved_contexts = []
+
+    context_resolution = None
+
+    # --------------------------------------------------
+    # CONTEXT-AWARE RESPONSE GENERATION
+    # --------------------------------------------------
+
+    if context_enabled:
+
+        response = generate_employee_response(
+            db,
+            employee,
+            validated_request.content,
+            history=history,
+            include_knowledge=(
+                validated_request.include_knowledge
+            ),
+            knowledge_limit=(
+                validated_request.knowledge_limit
+            ),
+            service=service,
+            intent_detection=intent_detection,
+            enable_context_resolution=True,
+            resolved_contexts=resolved_contexts,
+        )
+
+    else:
+
+        # Preserve the original invocation contract
+        # when context resolution is disabled.
+
+        response = generate_employee_response(
+            db,
+            employee,
+            validated_request.content,
+            history=history,
+            include_knowledge=(
+                validated_request.include_knowledge
+            ),
+            knowledge_limit=(
+                validated_request.knowledge_limit
+            ),
+            service=service,
+            intent_detection=intent_detection,
+        )
+
+    # --------------------------------------------------
+    # RESPONSE VALIDATION
+    # --------------------------------------------------
+
     if not isinstance(response, LLMResponse):
+
         raise ConversationEngineError(
             "Invalid AI generation response"
         )
 
-    # Return the generated response and original
-    # conversation state without database writes.
+    # --------------------------------------------------
+    # RESOLVED CONTEXT VALIDATION
+    # --------------------------------------------------
+
+    if context_enabled:
+
+        if len(resolved_contexts) != 1:
+
+            raise ConversationEngineError(
+                "Expected exactly one conversation "
+                "context resolution"
+            )
+
+        collected_context = resolved_contexts[0]
+
+        if not isinstance(
+            collected_context,
+            ConversationContextResolution,
+        ):
+
+            raise ConversationEngineError(
+                "Invalid collected conversation context"
+            )
+
+        try:
+
+            context_resolution = (
+                ConversationContextResolution.model_validate(
+                    collected_context.model_dump()
+                )
+            )
+
+        except ValueError:
+
+            raise ConversationEngineError(
+                "Invalid conversation context data"
+            ) from None
+
+        if (
+            context_resolution.original_message
+            != validated_request.content
+        ):
+
+            raise ConversationEngineError(
+                "Conversation context does not match "
+                "the original customer message"
+            )
+
+        if (
+            context_resolution.history_messages_used
+            > len(history)
+        ):
+
+            raise ConversationEngineError(
+                "Conversation context history count "
+                "exceeds available history"
+            )
+
+        if (
+            context_resolution.requires_clarification
+            and response.provider != SAFETY_PROVIDER
+        ):
+
+            raise ConversationEngineError(
+                "Clarification requires a deterministic "
+                "safety response"
+            )
+
+        if (
+            context_resolution.requires_clarification
+            and response.attempted_generation is not None
+        ):
+
+            raise ConversationEngineError(
+                "Clarification cannot include an "
+                "attempted provider generation"
+            )
+
+    # --------------------------------------------------
+    # PREPARED GENERATION RESULT
+    # --------------------------------------------------
 
     return PreparedConversationGeneration(
         organization_id=organization_uuid,
@@ -738,7 +893,9 @@ def prepare_conversation_generation(
             validated_request.include_knowledge
         ),
         intent_detection=intent_detection,
+        context_resolution=context_resolution,
     )
+
 
 
 # --------------------------------------------------
@@ -963,6 +1120,130 @@ def persist_conversation_action(
 # ATOMIC CONVERSATION PERSISTENCE
 # --------------------------------------------------
 
+def validate_prepared_context_metadata(
+    prepared: PreparedConversationGeneration,
+    *,
+    validated_content: str,
+    response: LLMResponse,
+) -> Optional[ConversationContextMetadata]:
+    """
+    Validate prepared conversation context before
+    constructing persistent generation metadata.
+
+    Context metadata remains advisory and must not
+    replace the original customer message or intent.
+    """
+
+    if not isinstance(
+        prepared,
+        PreparedConversationGeneration,
+    ):
+
+        raise ValueError(
+            "Invalid prepared conversation generation"
+        )
+
+    context = prepared.context_resolution
+
+    # Preserve backward compatibility for generation
+    # performed without context resolution.
+
+    if context is None:
+
+        return None
+
+    if not isinstance(
+        context,
+        ConversationContextResolution,
+    ):
+
+        raise ValueError(
+            "Invalid prepared conversation context"
+        )
+
+    # Revalidate the complete context object.
+
+    validated_context = (
+        ConversationContextResolution.model_validate(
+            context.model_dump()
+        )
+    )
+
+    # Context resolution requires knowledge retrieval.
+
+    if prepared.knowledge_enabled is not True:
+
+        raise ValueError(
+            "Context resolution requires "
+            "knowledge retrieval"
+        )
+
+    # Validate the original customer message.
+
+    if (
+        validated_context.original_message
+        != validated_content
+    ):
+
+        raise ValueError(
+            "Prepared context does not match "
+            "the original customer message"
+        )
+
+    # Validate the available conversation history.
+
+    if (
+        type(prepared.history_messages_used) is not int
+        or prepared.history_messages_used < 0
+    ):
+
+        raise ValueError(
+            "Invalid prepared history count"
+        )
+
+    if (
+        validated_context.history_messages_used
+        > prepared.history_messages_used
+    ):
+
+        raise ValueError(
+            "Context history count exceeds "
+            "available conversation history"
+        )
+
+    # Clarification must never originate from
+    # an attempted external provider generation.
+
+    if validated_context.requires_clarification:
+
+        if response.provider != SAFETY_PROVIDER:
+
+            raise ValueError(
+                "Context clarification requires "
+                "a deterministic safety response"
+            )
+
+        if response.attempted_generation is not None:
+
+            raise ValueError(
+                "Context clarification cannot include "
+                "attempted provider generation"
+            )
+
+        if response.usage is not None:
+
+            raise ValueError(
+                "Context clarification cannot include "
+                "provider token usage"
+            )
+
+    # Persist only compact, validated metadata.
+    # Do not duplicate the original customer message,
+    # retrieval query or retrieved knowledge content.
+
+    return ConversationContextMetadata.from_resolution(
+        validated_context
+    )
 
 def persist_conversation_generation(
     db: Session,
@@ -1014,6 +1295,15 @@ def persist_conversation_generation(
                 ).content
             )
 
+
+            context_metadata = (
+                validate_prepared_context_metadata(
+                    prepared,
+                    validated_content=validated_content,
+                    response=response,
+                )
+            )
+
             generation = ConversationGenerationMetadata(
                 provider=response.provider,
                 model=response.model,
@@ -1028,7 +1318,9 @@ def persist_conversation_generation(
                 knowledge_enabled=(
                     prepared.knowledge_enabled
                 ),
+                context_resolution=context_metadata,
             )
+
 
             # Revalidate intent detection data before
             # persisting customer message metadata.
@@ -1143,6 +1435,24 @@ def persist_conversation_generation(
 
         # Construct the generated assistant message.
 
+
+        # Construct generation metadata without changing
+        # the legacy metadata structure when context
+        # resolution is disabled.
+
+        generation_payload = generation.model_dump(
+            mode="json"
+        )
+
+        if generation.context_resolution is None:
+
+            generation_payload.pop(
+                "context_resolution",
+                None,
+            )
+
+        # Construct the generated assistant message.
+
         assistant_message = Message(
             id=uuid4(),
             conversation_id=conversation.id,
@@ -1152,10 +1462,11 @@ def persist_conversation_generation(
                 "generated_by_ai": (
                     response.provider != SAFETY_PROVIDER
                 ),
-                **generation.model_dump(mode="json"),
+                **generation_payload,
             },
             created_at=assistant_created_at,
         )
+
 
         # Update the conversation timestamp.
 
@@ -1271,6 +1582,58 @@ def persist_conversation_generation(
                 "Inconsistent conversation action response"
             )
 
+        # Verify context metadata consistency before
+        # committing the complete transaction.
+
+        if result.generation != generation:
+
+            raise ConversationPersistenceError(
+                "Inconsistent generation metadata"
+            )
+
+        if result.user_message.content != validated_content:
+
+            raise ConversationPersistenceError(
+                "Inconsistent original customer message"
+            )
+
+        if result.assistant_message.content != response.content:
+
+            raise ConversationPersistenceError(
+                "Inconsistent assistant response"
+            )
+
+        persisted_metadata = (
+            result.assistant_message.metadata or {}
+        )
+
+        if generation.context_resolution is None:
+
+            if "context_resolution" in persisted_metadata:
+
+                raise ConversationPersistenceError(
+                    "Unexpected persisted context metadata"
+                )
+
+        else:
+
+            expected_context_metadata = (
+                generation.context_resolution.model_dump(
+                    mode="json"
+                )
+            )
+
+            if (
+                persisted_metadata.get(
+                    "context_resolution"
+                )
+                != expected_context_metadata
+            ):
+
+                raise ConversationPersistenceError(
+                    "Inconsistent persisted context metadata"
+                )
+
         # Commit both messages, conversation changes,
         # action metadata and the internal AI action
         # atomically.
@@ -1314,6 +1677,7 @@ def persist_conversation_generation(
 # --------------------------------------------------
 
 
+
 def generate_conversation_response(
     db: Session,
     organization_id: UUID,
@@ -1322,6 +1686,7 @@ def generate_conversation_response(
     request: ConversationGenerationRequest,
     *,
     service: Optional[LLMService] = None,
+    enable_context_resolution: bool = False,
 ) -> ConversationGenerationResponse:
     """
     Generate and persist an AI conversation response.
@@ -1330,13 +1695,16 @@ def generate_conversation_response(
         1. Validate conversation context.
         2. Detect customer intent.
         3. Retrieve conversation history.
-        4. Generate the AI response.
-        5. Revalidate conversation state under row locks.
-        6. Calculate lead qualification.
-        7. Persist customer and assistant messages.
-        8. Select and persist the internal AI action.
-        9. Associate action metadata with the customer message.
-        10. Validate and commit the complete transaction.
+        4. Resolve conversation context when enabled.
+        5. Generate the AI response.
+        6. Revalidate conversation state under row locks.
+        7. Calculate lead qualification.
+        8. Persist customer and assistant messages.
+        9. Select and persist the internal AI action.
+        10. Associate action metadata with the customer message.
+        11. Validate and commit the complete transaction.
+
+    Context resolution is explicitly opt-in.
 
     The caller must authorize organization access.
 
@@ -1345,14 +1713,38 @@ def generate_conversation_response(
     """
 
     try:
-        prepared = prepare_conversation_generation(
-            db,
-            organization_id,
-            employee_id,
-            conversation_id,
-            request,
-            service=service,
-        )
+
+        if type(enable_context_resolution) is not bool:
+
+            raise ConversationValidationError(
+                "Enable context resolution must be a boolean"
+            )
+
+        if enable_context_resolution:
+
+            prepared = prepare_conversation_generation(
+                db,
+                organization_id,
+                employee_id,
+                conversation_id,
+                request,
+                service=service,
+                enable_context_resolution=True,
+            )
+
+        else:
+
+            # Preserve the original invocation contract
+            # when context resolution is disabled.
+
+            prepared = prepare_conversation_generation(
+                db,
+                organization_id,
+                employee_id,
+                conversation_id,
+                request,
+                service=service,
+            )
 
         # End the read transaction before acquiring
         # persistence locks in a new transaction.

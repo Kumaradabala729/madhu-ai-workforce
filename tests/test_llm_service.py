@@ -2453,3 +2453,1883 @@ def test_generate_employee_forwards_intent_to_llm():
     assert request.messages[-1].content == content
 
     db.commit.assert_not_called()
+
+# ==================================================
+# CONTEXT-AWARE KNOWLEDGE RETRIEVAL
+# ==================================================
+
+
+@pytest.mark.parametrize(
+    "message, history_messages, expected_query, expected_subject",
+    [
+        (
+            "Python course fee",
+            [],
+            "Python course fee",
+            "Python",
+        ),
+        (
+            "How long is it?",
+            ["Python course fee"],
+            "Python course duration",
+            "Python",
+        ),
+        (
+            "What about the fee?",
+            ["Python course duration"],
+            "Python course fee",
+            "Python",
+        ),
+        (
+            "What about Data Analytics?",
+            ["Python course duration"],
+            "Data Analytics course duration",
+            "Data Analytics",
+        ),
+        (
+            "What about Java?",
+            ["Python course fee"],
+            "Java course fee",
+            "Java",
+        ),
+        (
+            "What about Java?",
+            [
+                "Python course fee",
+                "How long is it?",
+                "What about Data Analytics?",
+            ],
+            "Java course duration",
+            "Java",
+        ),
+        (
+            "What about Java?",
+            [
+                "Python course fee",
+                "Quantum Computing course duration",
+            ],
+            "Java course details",
+            "Java",
+        ),
+        (
+            "Not Python, I want Java course fee",
+            [],
+            "Java course fee",
+            "Java",
+        ),
+        (
+            "What about Java?",
+            ["Is Python a 3-month course?"],
+            "Java course duration",
+            "Java",
+        ),
+        (
+            "What about Java?",
+            ["Online Marketing course fee"],
+            "Java course fee",
+            "Java",
+        ),
+    ],
+)
+def test_context_retrieval_resolved_query(
+    monkeypatch,
+    message,
+    history_messages,
+    expected_query,
+    expected_subject,
+):
+
+    from app.services import conversation_context
+
+    employee = make_employee()
+    db = Mock()
+
+    candidates = (
+        "Python",
+        "Java",
+        "Data Analytics",
+        "Online Marketing",
+    )
+
+    discovery = Mock(
+        return_value=candidates
+    )
+
+    monkeypatch.setattr(
+        conversation_context,
+        "discover_organization_subjects",
+        discovery,
+    )
+
+    knowledge = make_knowledge(
+        employee,
+        title=f"{expected_subject} Course Details",
+        content=f"Reference data for {expected_subject}.",
+    )
+
+    retrieval = Mock(
+        return_value=[knowledge]
+    )
+
+    monkeypatch.setattr(
+        llm_service,
+        "retrieve_knowledge",
+        retrieval,
+    )
+
+    history = [
+        LLMMessage(
+            role="user",
+            content=content,
+        )
+        for content in history_messages
+    ]
+
+    contexts = []
+    references = []
+
+    intent = detect_intent(message)
+
+    request = build_employee_llm_request(
+        db,
+        employee,
+        message,
+        history=history,
+        intent_detection=intent,
+        enable_context_resolution=True,
+        resolved_contexts=contexts,
+        retrieved_knowledge=references,
+    )
+
+    discovery.assert_called_once()
+
+    retrieval.assert_called_once_with(
+        db,
+        employee.organization_id,
+        expected_query,
+        preferred_language=employee.language,
+        limit=5,
+    )
+
+    assert len(contexts) == 1
+
+    context = contexts[0]
+
+    assert context.resolved_subject == expected_subject
+
+    assert context.retrieval_query == expected_query
+
+    assert context.original_message == message
+
+    assert not context.requires_clarification
+
+    assert references == [knowledge]
+
+    assert request.messages[-1].role == "user"
+
+    assert request.messages[-1].content == message
+
+    assert request.messages[1:-1] == history
+
+    assert "# Institute Reference Data" in (
+        request.messages[0].content
+    )
+
+    assert "# Customer Intent Advisory" in (
+        request.messages[0].content
+    )
+
+    assert "# Conversation Clarification" not in (
+        request.messages[0].content
+    )
+
+
+@pytest.mark.parametrize(
+    "message, history_messages",
+    [
+        (
+            "How long is it?",
+            [],
+        ),
+        (
+            "What about the fee?",
+            [],
+        ),
+        (
+            "Python and Java course fees",
+            [],
+        ),
+        (
+            "How long is it?",
+            ["Python and Java course fees"],
+        ),
+        (
+            "How long is it?",
+            [
+                "Python course fee",
+                "Quantum Computing course duration",
+            ],
+        ),
+        (
+            "What about that one?",
+            ["Python course fee"],
+        ),
+        (
+            "Python Robotics course fee",
+            ["Python course duration"],
+        ),
+    ],
+)
+def test_context_retrieval_clarification_skips_knowledge(
+    monkeypatch,
+    message,
+    history_messages,
+):
+
+    from app.services import conversation_context
+
+    employee = make_employee()
+    db = Mock()
+
+    discovery = Mock(
+        return_value=(
+            "Python",
+            "Java",
+            "Data Analytics",
+        )
+    )
+
+    retrieval = Mock()
+
+    monkeypatch.setattr(
+        conversation_context,
+        "discover_organization_subjects",
+        discovery,
+    )
+
+    monkeypatch.setattr(
+        llm_service,
+        "retrieve_knowledge",
+        retrieval,
+    )
+
+    history = [
+        LLMMessage(
+            role="user",
+            content=content,
+        )
+        for content in history_messages
+    ]
+
+    contexts = []
+    references = []
+
+    request = build_employee_llm_request(
+        db,
+        employee,
+        message,
+        history=history,
+        enable_context_resolution=True,
+        resolved_contexts=contexts,
+        retrieved_knowledge=references,
+    )
+
+    discovery.assert_called_once()
+
+    retrieval.assert_not_called()
+
+    assert len(contexts) == 1
+
+    assert contexts[0].requires_clarification
+
+    assert contexts[0].retrieval_query is None
+
+    assert contexts[0].resolved_subject is None
+
+    assert references == []
+
+    assert request.messages[-1].content == message
+
+    assert "# Conversation Clarification" in (
+        request.messages[0].content
+    )
+
+    assert "# Institute Reference Data" not in (
+        request.messages[0].content
+    )
+
+
+def test_context_retrieval_catalog_overflow(
+    monkeypatch,
+):
+
+    from app.services import conversation_context
+
+    employee = make_employee()
+    db = Mock()
+
+    discovery = Mock(
+        side_effect=(
+            conversation_context.SubjectDiscoveryLimitExceeded(
+                limit=200
+            )
+        )
+    )
+
+    retrieval = Mock()
+
+    monkeypatch.setattr(
+        conversation_context,
+        "discover_organization_subjects",
+        discovery,
+    )
+
+    monkeypatch.setattr(
+        llm_service,
+        "retrieve_knowledge",
+        retrieval,
+    )
+
+    contexts = []
+    references = []
+
+    request = build_employee_llm_request(
+        db,
+        employee,
+        "What about Java?",
+        history=[
+            LLMMessage(
+                role="user",
+                content="Python course fee",
+            ),
+        ],
+        enable_context_resolution=True,
+        resolved_contexts=contexts,
+        retrieved_knowledge=references,
+    )
+
+    discovery.assert_called_once()
+
+    retrieval.assert_not_called()
+
+    assert len(contexts) == 1
+
+    assert contexts[0].requires_clarification
+
+    assert contexts[0].resolution_type == "unresolved"
+
+    assert contexts[0].retrieval_query is None
+
+    assert contexts[0].history_messages_used == 0
+
+    assert references == []
+
+    assert "# Conversation Clarification" in (
+        request.messages[0].content
+    )
+
+
+def test_context_retrieval_disabled_preserves_query(
+    monkeypatch,
+):
+
+    employee = make_employee()
+    db = Mock()
+
+    resolver = Mock()
+
+    retrieval = Mock(
+        return_value=[]
+    )
+
+    monkeypatch.setattr(
+        llm_service,
+        "resolve_safe_organization_conversation_context",
+        resolver,
+    )
+
+    monkeypatch.setattr(
+        llm_service,
+        "retrieve_knowledge",
+        retrieval,
+    )
+
+    contexts = []
+
+    request = build_employee_llm_request(
+        db,
+        employee,
+        "How long is it?",
+        history=[
+            LLMMessage(
+                role="user",
+                content="Python course fee",
+            ),
+        ],
+        enable_context_resolution=False,
+        resolved_contexts=contexts,
+    )
+
+    resolver.assert_not_called()
+
+    retrieval.assert_called_once_with(
+        db,
+        employee.organization_id,
+        "How long is it?",
+        preferred_language=employee.language,
+        limit=5,
+    )
+
+    assert contexts == []
+
+    assert request.messages[-1].content == (
+        "How long is it?"
+    )
+
+
+def test_context_retrieval_knowledge_disabled(
+    monkeypatch,
+):
+
+    employee = make_employee()
+    db = Mock()
+
+    resolver = Mock()
+    retrieval = Mock()
+
+    monkeypatch.setattr(
+        llm_service,
+        "resolve_safe_organization_conversation_context",
+        resolver,
+    )
+
+    monkeypatch.setattr(
+        llm_service,
+        "retrieve_knowledge",
+        retrieval,
+    )
+
+    contexts = []
+    references = []
+
+    request = build_employee_llm_request(
+        db,
+        employee,
+        "How long is it?",
+        include_knowledge=False,
+        enable_context_resolution=True,
+        resolved_contexts=contexts,
+        retrieved_knowledge=references,
+    )
+
+    resolver.assert_not_called()
+
+    retrieval.assert_not_called()
+
+    assert contexts == []
+
+    assert references == []
+
+    assert request.messages[-1].content == (
+        "How long is it?"
+    )
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        None,
+        0,
+        1,
+        "true",
+        [],
+    ],
+)
+def test_context_retrieval_invalid_configuration(
+    monkeypatch,
+    value,
+):
+
+    employee = make_employee()
+    db = Mock()
+
+    resolver = Mock()
+    retrieval = Mock()
+
+    monkeypatch.setattr(
+        llm_service,
+        "resolve_safe_organization_conversation_context",
+        resolver,
+    )
+
+    monkeypatch.setattr(
+        llm_service,
+        "retrieve_knowledge",
+        retrieval,
+    )
+
+    with pytest.raises(
+        LLMRequestError,
+        match="Enable context resolution must be a boolean",
+    ):
+
+        build_employee_llm_request(
+            db,
+            employee,
+            "Python course fee",
+            enable_context_resolution=value,
+        )
+
+    resolver.assert_not_called()
+
+    retrieval.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "collector",
+    [
+        {},
+        (),
+        "invalid",
+        [object()],
+    ],
+)
+def test_context_retrieval_invalid_collector(
+    monkeypatch,
+    collector,
+):
+
+    employee = make_employee()
+    db = Mock()
+
+    resolver = Mock()
+    retrieval = Mock()
+
+    monkeypatch.setattr(
+        llm_service,
+        "resolve_safe_organization_conversation_context",
+        resolver,
+    )
+
+    monkeypatch.setattr(
+        llm_service,
+        "retrieve_knowledge",
+        retrieval,
+    )
+
+    with pytest.raises(
+        LLMRequestError,
+        match="Resolved contexts",
+    ):
+
+        build_employee_llm_request(
+            db,
+            employee,
+            "Python course fee",
+            enable_context_resolution=True,
+            resolved_contexts=collector,
+        )
+
+    resolver.assert_not_called()
+
+    retrieval.assert_not_called()
+
+
+def test_context_retrieval_rejects_foreign_knowledge(
+    monkeypatch,
+):
+
+    from app.services import conversation_context
+
+    employee = make_employee()
+    db = Mock()
+
+    monkeypatch.setattr(
+        conversation_context,
+        "discover_organization_subjects",
+        Mock(return_value=("Python",)),
+    )
+
+    foreign_knowledge = make_knowledge(
+        employee,
+        organization_id=uuid4(),
+    )
+
+    retrieval = Mock(
+        return_value=[foreign_knowledge]
+    )
+
+    monkeypatch.setattr(
+        llm_service,
+        "retrieve_knowledge",
+        retrieval,
+    )
+
+    references = []
+
+    with pytest.raises(
+        LLMResponseError,
+        match="Knowledge organization mismatch",
+    ):
+
+        build_employee_llm_request(
+            db,
+            employee,
+            "How long is it?",
+            history=[
+                LLMMessage(
+                    role="user",
+                    content="Python course fee",
+                ),
+            ],
+            enable_context_resolution=True,
+            retrieved_knowledge=references,
+        )
+
+    retrieval.assert_called_once_with(
+        db,
+        employee.organization_id,
+        "Python course duration",
+        preferred_language=employee.language,
+        limit=5,
+    )
+
+    assert references == []
+
+
+def test_context_retrieval_propagates_database_error(
+    monkeypatch,
+):
+
+    from app.services import conversation_context
+
+    employee = make_employee()
+    db = Mock()
+
+    discovery = Mock(
+        side_effect=RuntimeError(
+            "Database unavailable"
+        )
+    )
+
+    retrieval = Mock()
+
+    monkeypatch.setattr(
+        conversation_context,
+        "discover_organization_subjects",
+        discovery,
+    )
+
+    monkeypatch.setattr(
+        llm_service,
+        "retrieve_knowledge",
+        retrieval,
+    )
+
+    contexts = []
+
+    with pytest.raises(
+        RuntimeError,
+        match="Database unavailable",
+    ):
+
+        build_employee_llm_request(
+            db,
+            employee,
+            "Python course fee",
+            enable_context_resolution=True,
+            resolved_contexts=contexts,
+        )
+
+    retrieval.assert_not_called()
+
+    assert contexts == []
+
+
+def test_context_retrieval_ignores_assistant_subject(
+    monkeypatch,
+):
+
+    from app.services import conversation_context
+
+    employee = make_employee()
+    db = Mock()
+
+    monkeypatch.setattr(
+        conversation_context,
+        "discover_organization_subjects",
+        Mock(
+            return_value=(
+                "Python",
+                "Java",
+            )
+        ),
+    )
+
+    retrieval = Mock(
+        return_value=[]
+    )
+
+    monkeypatch.setattr(
+        llm_service,
+        "retrieve_knowledge",
+        retrieval,
+    )
+
+    contexts = []
+
+    request = build_employee_llm_request(
+        db,
+        employee,
+        "How long is it?",
+        history=[
+            LLMMessage(
+                role="user",
+                content="Python course fee",
+            ),
+            LLMMessage(
+                role="assistant",
+                content="Java course duration is six months.",
+            ),
+        ],
+        enable_context_resolution=True,
+        resolved_contexts=contexts,
+    )
+
+    retrieval.assert_called_once_with(
+        db,
+        employee.organization_id,
+        "Python course duration",
+        preferred_language=employee.language,
+        limit=5,
+    )
+
+    assert contexts[0].resolved_subject == "Python"
+
+    assert contexts[0].requested_attribute == "duration"
+
+    assert request.messages[-1].content == (
+        "How long is it?"
+    )
+
+
+def test_context_retrieval_rejects_rewritten_intent(
+    monkeypatch,
+):
+
+    from app.services import conversation_context
+
+    employee = make_employee()
+    db = Mock()
+
+    monkeypatch.setattr(
+        conversation_context,
+        "discover_organization_subjects",
+        Mock(return_value=("Python", "Java")),
+    )
+
+    monkeypatch.setattr(
+        llm_service,
+        "retrieve_knowledge",
+        Mock(return_value=[]),
+    )
+
+    original_message = "What about Java?"
+
+    incorrect_intent = detect_intent(
+        "Java course fee"
+    )
+
+    assert incorrect_intent != detect_intent(
+        original_message
+    )
+
+    with pytest.raises(
+        LLMRequestError,
+        match="Intent context does not match user message",
+    ):
+
+        build_employee_llm_request(
+            db,
+            employee,
+            original_message,
+            history=[
+                LLMMessage(
+                    role="user",
+                    content="Python course fee",
+                ),
+            ],
+            intent_detection=incorrect_intent,
+            enable_context_resolution=True,
+        )
+
+# ==================================================
+# DETERMINISTIC CONVERSATION CLARIFICATION
+# ==================================================
+
+
+@pytest.mark.parametrize(
+    "message, history_messages",
+    [
+        (
+            "How long is it?",
+            [],
+        ),
+        (
+            "What about the fee?",
+            [],
+        ),
+        (
+            "Python and Java course fees",
+            [],
+        ),
+        (
+            "How long is it?",
+            ["Python and Java course fees"],
+        ),
+        (
+            "What about that one?",
+            ["Python course fee"],
+        ),
+        (
+            "How long is it?",
+            [
+                "Python course fee",
+                "Quantum Computing course duration",
+            ],
+        ),
+        (
+            "Python Robotics course fee",
+            ["Python course duration"],
+        ),
+    ],
+)
+def test_context_clarification_skips_generation(
+    monkeypatch,
+    message,
+    history_messages,
+):
+
+    from app.services import conversation_context
+
+    from app.services.response_safety import (
+        SAFETY_PROVIDER,
+        SAFETY_MODEL,
+        CONTEXT_CLARIFICATION_RESPONSES,
+    )
+
+    employee = make_employee()
+    db = Mock()
+
+    provider = MockProvider()
+
+    service = LLMService(
+        provider=provider,
+        configuration=make_enabled_settings(),
+    )
+
+    discovery = Mock(
+        return_value=(
+            "Python",
+            "Java",
+            "Data Analytics",
+        )
+    )
+
+    retrieval = Mock()
+
+    monkeypatch.setattr(
+        conversation_context,
+        "discover_organization_subjects",
+        discovery,
+    )
+
+    monkeypatch.setattr(
+        llm_service,
+        "retrieve_knowledge",
+        retrieval,
+    )
+
+    history = [
+        LLMMessage(
+            role="user",
+            content=content,
+        )
+        for content in history_messages
+    ]
+
+    contexts = []
+
+    response = generate_employee_response(
+        db,
+        employee,
+        message,
+        history=history,
+        service=service,
+        enable_context_resolution=True,
+        resolved_contexts=contexts,
+    )
+
+    discovery.assert_called_once()
+
+    retrieval.assert_not_called()
+
+    assert provider.requests == []
+
+    assert len(contexts) == 1
+
+    assert contexts[0].requires_clarification
+
+    assert contexts[0].retrieval_query is None
+
+    assert contexts[0].resolved_subject is None
+
+    assert contexts[0].original_message == message
+
+    assert response.provider == SAFETY_PROVIDER
+
+    assert response.model == SAFETY_MODEL
+
+    assert response.finish_reason == "stop"
+
+    assert response.usage is None
+
+    assert response.attempted_generation is None
+
+    assert response.content == (
+        CONTEXT_CLARIFICATION_RESPONSES["en"]
+    )
+
+
+@pytest.mark.parametrize(
+    "language, message",
+    [
+        (
+            "en",
+            "How long is it?",
+        ),
+        (
+            "te",
+            "\u0c2b\u0c40\u0c1c\u0c41?",
+        ),
+        (
+            "hi",
+            "\u092b\u0940\u0938?",
+        ),
+    ],
+)
+def test_context_clarification_localized_response(
+    monkeypatch,
+    language,
+    message,
+):
+
+    from app.schemas.conversation_context import (
+        ConversationContextResolution,
+    )
+
+    from app.services.response_safety import (
+        SAFETY_PROVIDER,
+        CONTEXT_CLARIFICATION_RESPONSES,
+    )
+
+    employee = make_employee(
+        language=language,
+    )
+
+    provider = MockProvider()
+
+    service = LLMService(
+        provider=provider,
+        configuration=make_enabled_settings(),
+    )
+
+    context = ConversationContextResolution(
+        original_message=message,
+        resolution_type="unresolved",
+        requires_clarification=True,
+    )
+
+    resolver = Mock(
+        return_value=context
+    )
+
+    retrieval = Mock()
+
+    monkeypatch.setattr(
+        llm_service,
+        "resolve_safe_organization_conversation_context",
+        resolver,
+    )
+
+    monkeypatch.setattr(
+        llm_service,
+        "retrieve_knowledge",
+        retrieval,
+    )
+
+    response = generate_employee_response(
+        Mock(),
+        employee,
+        message,
+        service=service,
+        enable_context_resolution=True,
+    )
+
+    resolver.assert_called_once()
+
+    retrieval.assert_not_called()
+
+    assert provider.requests == []
+
+    assert response.provider == SAFETY_PROVIDER
+
+    assert response.content == (
+        CONTEXT_CLARIFICATION_RESPONSES[language]
+    )
+
+    assert response.attempted_generation is None
+
+    if language == "te":
+
+        assert any(
+            "\u0c00" <= char <= "\u0c7f"
+            for char in response.content
+        )
+
+    elif language == "hi":
+
+        assert any(
+            "\u0900" <= char <= "\u097f"
+            for char in response.content
+        )
+
+
+def test_context_clarification_overflow_skips_generation(
+    monkeypatch,
+):
+
+    from app.services import conversation_context
+
+    from app.services.response_safety import (
+        SAFETY_PROVIDER,
+        CONTEXT_CLARIFICATION_RESPONSES,
+    )
+
+    employee = make_employee()
+
+    provider = MockProvider()
+
+    service = LLMService(
+        provider=provider,
+        configuration=make_enabled_settings(),
+    )
+
+    discovery = Mock(
+        side_effect=(
+            conversation_context.SubjectDiscoveryLimitExceeded(
+                limit=200
+            )
+        )
+    )
+
+    retrieval = Mock()
+
+    monkeypatch.setattr(
+        conversation_context,
+        "discover_organization_subjects",
+        discovery,
+    )
+
+    monkeypatch.setattr(
+        llm_service,
+        "retrieve_knowledge",
+        retrieval,
+    )
+
+    contexts = []
+
+    response = generate_employee_response(
+        Mock(),
+        employee,
+        "What about Java?",
+        history=[
+            LLMMessage(
+                role="user",
+                content="Python course fee",
+            ),
+        ],
+        service=service,
+        enable_context_resolution=True,
+        resolved_contexts=contexts,
+    )
+
+    discovery.assert_called_once()
+
+    retrieval.assert_not_called()
+
+    assert provider.requests == []
+
+    assert len(contexts) == 1
+
+    assert contexts[0].resolution_type == "unresolved"
+
+    assert contexts[0].requires_clarification
+
+    assert response.provider == SAFETY_PROVIDER
+
+    assert response.content == (
+        CONTEXT_CLARIFICATION_RESPONSES["en"]
+    )
+
+
+@pytest.mark.parametrize(
+    "message, expected_reason",
+    [
+        (
+            "Book a demo appointment",
+            "external_action",
+        ),
+        (
+            "Can I get a 50% discount?",
+            "unconfirmed_discount",
+        ),
+    ],
+)
+def test_context_clarification_preserves_safety_priority(
+    monkeypatch,
+    message,
+    expected_reason,
+):
+
+    from app.schemas.conversation_context import (
+        ConversationContextResolution,
+    )
+
+    from app.services.response_safety import (
+        SAFE_RESPONSES,
+        SAFETY_PROVIDER,
+    )
+
+    employee = make_employee()
+
+    provider = MockProvider()
+
+    service = LLMService(
+        provider=provider,
+        configuration=make_enabled_settings(),
+    )
+
+    context = ConversationContextResolution(
+        original_message=message,
+        resolution_type="unresolved",
+        requires_clarification=True,
+    )
+
+    monkeypatch.setattr(
+        llm_service,
+        "resolve_safe_organization_conversation_context",
+        Mock(return_value=context),
+    )
+
+    retrieval = Mock()
+
+    monkeypatch.setattr(
+        llm_service,
+        "retrieve_knowledge",
+        retrieval,
+    )
+
+    response = generate_employee_response(
+        Mock(),
+        employee,
+        message,
+        service=service,
+        enable_context_resolution=True,
+    )
+
+    retrieval.assert_not_called()
+
+    assert provider.requests == []
+
+    assert response.provider == SAFETY_PROVIDER
+
+    assert response.content == (
+        SAFE_RESPONSES["en"][expected_reason]
+    )
+
+    assert response.attempted_generation is None
+
+
+def test_context_clarification_employment_never_generated(
+    monkeypatch,
+):
+
+    from app.schemas.conversation_context import (
+        ConversationContextResolution,
+    )
+
+    from app.services.response_safety import (
+        SAFETY_PROVIDER,
+        CONTEXT_CLARIFICATION_RESPONSES,
+    )
+
+    employee = make_employee()
+
+    provider = MockProvider()
+
+    service = LLMService(
+        provider=provider,
+        configuration=make_enabled_settings(),
+    )
+
+    message = "Does it guarantee a job?"
+
+    context = ConversationContextResolution(
+        original_message=message,
+        resolution_type="unresolved",
+        requires_clarification=True,
+    )
+
+    monkeypatch.setattr(
+        llm_service,
+        "resolve_safe_organization_conversation_context",
+        Mock(return_value=context),
+    )
+
+    retrieval = Mock()
+
+    monkeypatch.setattr(
+        llm_service,
+        "retrieve_knowledge",
+        retrieval,
+    )
+
+    response = generate_employee_response(
+        Mock(),
+        employee,
+        message,
+        service=service,
+        enable_context_resolution=True,
+    )
+
+    retrieval.assert_not_called()
+
+    assert provider.requests == []
+
+    assert response.provider == SAFETY_PROVIDER
+
+    assert response.content == (
+        "I cannot promise or guarantee employment. "
+        "Please contact the institute staff for "
+        "confirmed placement policy details."
+    )
+
+    assert response.attempted_generation is None
+
+
+def test_context_clarification_disabled_provider(
+    monkeypatch,
+):
+
+    employee = make_employee()
+
+    provider = MockProvider()
+
+    service = LLMService(
+        provider=provider,
+        configuration=make_settings(
+            llm_enabled=False,
+        ),
+    )
+
+    resolver = Mock()
+    retrieval = Mock()
+
+    monkeypatch.setattr(
+        llm_service,
+        "resolve_safe_organization_conversation_context",
+        resolver,
+    )
+
+    monkeypatch.setattr(
+        llm_service,
+        "retrieve_knowledge",
+        retrieval,
+    )
+
+    with pytest.raises(LLMDisabledError):
+
+        generate_employee_response(
+            Mock(),
+            employee,
+            "How long is it?",
+            service=service,
+            enable_context_resolution=True,
+        )
+
+    resolver.assert_not_called()
+
+    retrieval.assert_not_called()
+
+    assert provider.requests == []
+
+
+
+def test_context_resolved_generation_allowed(
+    monkeypatch,
+):
+
+    from app.services import conversation_context
+
+    employee = make_employee()
+
+    expected_response = make_response(
+        content="The Python course fee is INR 15000.",
+    )
+
+    provider = MockProvider(
+        response=expected_response,
+    )
+
+    service = LLMService(
+        provider=provider,
+        configuration=make_enabled_settings(),
+    )
+
+    monkeypatch.setattr(
+        conversation_context,
+        "discover_organization_subjects",
+        Mock(return_value=("Python", "Java")),
+    )
+
+    knowledge = make_knowledge(
+        employee,
+        title="Python Course Fees",
+        content="The Python course fee is INR 15000.",
+    )
+
+    unrelated_knowledge = make_knowledge(
+        employee,
+        title="Java Course Fees",
+        content="The Java course fee is INR 25000.",
+    )
+
+    retrieval = Mock(
+        return_value=[
+            unrelated_knowledge,
+            knowledge,
+        ]
+    )
+
+    monkeypatch.setattr(
+        llm_service,
+        "retrieve_knowledge",
+        retrieval,
+    )
+
+    resolved_contexts = []
+
+    response = generate_employee_response(
+        Mock(),
+        employee,
+        "Python course fee",
+        service=service,
+        enable_context_resolution=True,
+        resolved_contexts=resolved_contexts,
+    )
+
+    retrieval.assert_called_once()
+
+    assert len(provider.requests) == 1
+
+    assert response.content == expected_response.content
+
+    assert response.provider == "mock"
+
+    assert response.attempted_generation is None
+
+    assert len(resolved_contexts) == 1
+
+    context = resolved_contexts[0]
+
+    assert context.resolved_subject == "Python"
+
+    assert context.requested_attribute == "fee"
+
+    assert not context.requires_clarification
+
+    request = provider.requests[0]
+
+    assert request.messages[-1].role == "user"
+
+    assert (
+        request.messages[-1].content
+        == "Python course fee"
+    )
+
+    system_prompt = request.messages[0].content
+
+    assert (
+        "# Resolved Conversation Context"
+        in system_prompt
+    )
+
+    assert (
+        "Resolved subject: Python"
+        in system_prompt
+    )
+
+    assert (
+        "Requested attribute: fee"
+        in system_prompt
+    )
+
+    assert str(knowledge.entry_id) in system_prompt
+
+    assert (
+        str(unrelated_knowledge.entry_id)
+        not in system_prompt
+    )
+
+    assert "INR 15000" in system_prompt
+
+    assert "INR 25000" not in system_prompt
+
+# ==================================================
+# CONTEXT-AWARE GUARDED GENERATION TESTS
+# ==================================================
+
+
+@pytest.mark.parametrize(
+    "title,content,expected_generation",
+    [
+        (
+            "Python Course Duration",
+            "Python course duration is three months.",
+            True,
+        ),
+        (
+            "Java Course Duration",
+            "Java course duration is six months.",
+            False,
+        ),
+        (
+            "Advanced Python Course",
+            "Advanced Python duration is nine months.",
+            False,
+        ),
+        (
+            "General Fees",
+            "General institute fee information.",
+            False,
+        ),
+        (
+            "Python Robotics Course",
+            "Python Robotics duration is six months.",
+            False,
+        ),
+    ],
+)
+def test_context_guarded_follow_up_generation(
+    monkeypatch,
+    title,
+    content,
+    expected_generation,
+):
+
+    from app.services import conversation_context
+
+    employee = make_employee()
+
+    provider = MockProvider(
+        response=make_response(
+            content="The Python course lasts three months.",
+        )
+    )
+
+    service = LLMService(
+        provider=provider,
+        configuration=make_enabled_settings(),
+    )
+
+    monkeypatch.setattr(
+        conversation_context,
+        "discover_organization_subjects",
+        Mock(
+            return_value=(
+                "Python",
+                "Java",
+                "Advanced Python",
+                "Python Robotics",
+            )
+        ),
+    )
+
+    knowledge = make_knowledge(
+        employee,
+        title=title,
+        content=content,
+        category="course",
+    )
+
+    retrieval = Mock(
+        return_value=[knowledge]
+    )
+
+    monkeypatch.setattr(
+        llm_service,
+        "retrieve_knowledge",
+        retrieval,
+    )
+
+    history = [
+        LLMMessage(
+            role="user",
+            content="Python course fee",
+        ),
+        LLMMessage(
+            role="assistant",
+            content="The Python course fee is INR 15000.",
+        ),
+    ]
+
+    resolved_contexts = []
+
+    response = generate_employee_response(
+        Mock(),
+        employee,
+        "How long is it?",
+        history=history,
+        service=service,
+        enable_context_resolution=True,
+        resolved_contexts=resolved_contexts,
+    )
+
+    retrieval.assert_called_once()
+
+    assert (
+        retrieval.call_args.args[2]
+        == "Python course duration"
+    )
+
+    assert len(resolved_contexts) == 1
+
+    context = resolved_contexts[0]
+
+    assert context.resolved_subject == "Python"
+
+    assert context.requested_attribute == "duration"
+
+    assert not context.requires_clarification
+
+    if expected_generation:
+
+        assert len(provider.requests) == 1
+
+        assert response.provider == "mock"
+
+        request = provider.requests[0]
+
+        assert (
+            request.messages[-1].content
+            == "How long is it?"
+        )
+
+        system_prompt = request.messages[0].content
+
+        assert (
+            "Resolved subject: Python"
+            in system_prompt
+        )
+
+        assert (
+            "Requested attribute: duration"
+            in system_prompt
+        )
+
+        assert (
+            str(knowledge.entry_id)
+            in system_prompt
+        )
+
+    else:
+
+        assert provider.requests == []
+
+        assert response.provider == "madhu_safety"
+
+        assert response.usage is None
+
+        assert response.attempted_generation is None
+
+
+def test_context_guarded_topic_switch_generation(
+    monkeypatch,
+):
+
+    from app.services import conversation_context
+
+    employee = make_employee()
+
+    provider = MockProvider(
+        response=make_response(
+            content="The Java course lasts six months.",
+        )
+    )
+
+    service = LLMService(
+        provider=provider,
+        configuration=make_enabled_settings(),
+    )
+
+    monkeypatch.setattr(
+        conversation_context,
+        "discover_organization_subjects",
+        Mock(return_value=("Python", "Java")),
+    )
+
+    python_knowledge = make_knowledge(
+        employee,
+        title="Python Course Duration",
+        content="Python duration is three months.",
+        category="course",
+    )
+
+    java_knowledge = make_knowledge(
+        employee,
+        title="Java Course Duration",
+        content="Java duration is six months.",
+        category="course",
+    )
+
+    retrieval = Mock(
+        return_value=[
+            python_knowledge,
+            java_knowledge,
+        ]
+    )
+
+    monkeypatch.setattr(
+        llm_service,
+        "retrieve_knowledge",
+        retrieval,
+    )
+
+    history = [
+        LLMMessage(
+            role="user",
+            content="Python course duration",
+        ),
+        LLMMessage(
+            role="assistant",
+            content="Python lasts three months.",
+        ),
+    ]
+
+    resolved_contexts = []
+
+    response = generate_employee_response(
+        Mock(),
+        employee,
+        "What about Java?",
+        history=history,
+        service=service,
+        enable_context_resolution=True,
+        resolved_contexts=resolved_contexts,
+    )
+
+    retrieval.assert_called_once()
+
+    assert (
+        retrieval.call_args.args[2]
+        == "Java course duration"
+    )
+
+    assert len(provider.requests) == 1
+
+    assert response.provider == "mock"
+
+    assert len(resolved_contexts) == 1
+
+    context = resolved_contexts[0]
+
+    assert context.resolution_type == "topic_switch"
+
+    assert context.previous_subject == "Python"
+
+    assert context.resolved_subject == "Java"
+
+    assert context.requested_attribute == "duration"
+
+    request = provider.requests[0]
+
+    assert (
+        request.messages[-1].content
+        == "What about Java?"
+    )
+
+    system_prompt = request.messages[0].content
+
+    assert "Resolved subject: Java" in system_prompt
+
+    assert (
+        str(java_knowledge.entry_id)
+        in system_prompt
+    )
+
+    assert (
+        str(python_knowledge.entry_id)
+        not in system_prompt
+    )
+
+
+@pytest.mark.parametrize(
+    "evidence_type",
+    [
+        "missing",
+        "oversized",
+    ],
+)
+def test_context_guarded_missing_prompt_evidence(
+    monkeypatch,
+    evidence_type,
+):
+
+    from app.services import conversation_context
+
+    from app.services.knowledge_retrieval import (
+        MAX_CONTEXT_LENGTH,
+    )
+
+    employee = make_employee()
+
+    provider = MockProvider()
+
+    service = LLMService(
+        provider=provider,
+        configuration=make_enabled_settings(),
+    )
+
+    monkeypatch.setattr(
+        conversation_context,
+        "discover_organization_subjects",
+        Mock(return_value=("Python",)),
+    )
+
+    knowledge_results = []
+
+    if evidence_type == "oversized":
+
+        knowledge_results.append(
+            make_knowledge(
+                employee,
+                title="Python Course Duration",
+                content="X" * MAX_CONTEXT_LENGTH,
+                category="course",
+            )
+        )
+
+    retrieval = Mock(
+        return_value=knowledge_results
+    )
+
+    monkeypatch.setattr(
+        llm_service,
+        "retrieve_knowledge",
+        retrieval,
+    )
+
+    history = [
+        LLMMessage(
+            role="user",
+            content="Python course duration",
+        ),
+        LLMMessage(
+            role="assistant",
+            content="Python lasts three months.",
+        ),
+    ]
+
+    response = generate_employee_response(
+        Mock(),
+        employee,
+        "How long is it?",
+        history=history,
+        service=service,
+        enable_context_resolution=True,
+    )
+
+    retrieval.assert_called_once()
+
+    assert provider.requests == []
+
+    assert response.provider == "madhu_safety"
+
+    assert response.usage is None
+
+    assert response.attempted_generation is None
+
+
+def test_context_guarded_post_generation_safety(
+    monkeypatch,
+):
+
+    from app.services import conversation_context
+
+    employee = make_employee()
+
+    provider = MockProvider(
+        response=make_response(
+            content="Incomplete response",
+            finish_reason="length",
+        )
+    )
+
+    service = LLMService(
+        provider=provider,
+        configuration=make_enabled_settings(),
+    )
+
+    monkeypatch.setattr(
+        conversation_context,
+        "discover_organization_subjects",
+        Mock(return_value=("Python",)),
+    )
+
+    knowledge = make_knowledge(
+        employee,
+        title="Python Course Fees",
+    )
+
+    monkeypatch.setattr(
+        llm_service,
+        "retrieve_knowledge",
+        Mock(return_value=[knowledge]),
+    )
+
+    response = generate_employee_response(
+        Mock(),
+        employee,
+        "Python course fee",
+        service=service,
+        enable_context_resolution=True,
+    )
+
+    assert len(provider.requests) == 1
+
+    assert response.provider == "madhu_safety"
+
+    assert response.attempted_generation is not None
+
+    assert (
+        response.attempted_generation.provider
+        == "mock"
+    )
+
+    assert (
+        response.attempted_generation.finish_reason
+        == "length"
+    )
+
+    assert response.content != "Incomplete response"

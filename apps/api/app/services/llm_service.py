@@ -1,10 +1,12 @@
+
 from typing import List, Optional
-from app.schemas.intent import IntentDetectionResponse
-from app.services.intent_detection import detect_intent
+
 from sqlalchemy.orm import Session
 
 from app.core.config import Settings, settings
 from app.models.ai_employee import AIEmployee
+
+from app.schemas.intent import IntentDetectionResponse
 
 from app.schemas.llm import (
     LLMMessage,
@@ -12,11 +14,18 @@ from app.schemas.llm import (
     LLMResponse,
 )
 
+from app.schemas.conversation_context import (
+    ConversationContextResolution,
+)
+
+from app.services.intent_detection import detect_intent
+
 from app.services.ai_employee_config import (
     build_employee_system_prompt,
 )
 
 from app.services.knowledge_retrieval import (
+    KnowledgeRetrievalResult,
     retrieve_knowledge,
     build_knowledge_context,
 )
@@ -32,16 +41,18 @@ from app.services.llm_providers.base import (
 from app.services.llm_providers.openai_compatible import (
     OpenAICompatibleProvider,
 )
-from app.services.knowledge_retrieval import (
-    KnowledgeRetrievalResult,
-    retrieve_knowledge,
-    build_knowledge_context,
-)
 
 from app.services.response_safety import (
     evaluate_response_safety,
     evaluate_generated_response,
     build_safety_response,
+)
+
+from app.services.conversation_context import (
+    resolve_safe_organization_conversation_context,
+)
+from app.services.context_grounding import (
+    filter_subject_grounded_knowledge,
 )
 
 # --------------------------------------------------
@@ -85,7 +96,6 @@ def create_llm_provider(
             "LLM model is not configured"
         )
 
-
     return OpenAICompatibleProvider(
         api_key=config.llm_api_key.get_secret_value(),
         base_url=config.llm_base_url,
@@ -95,7 +105,6 @@ def create_llm_provider(
         max_output_tokens=config.llm_max_output_tokens,
         allow_local_http=config.llm_allow_local_http,
     )
-
 
 
 # --------------------------------------------------
@@ -288,6 +297,7 @@ def build_intent_advisory_context(
 
     return "\n".join(lines)
 
+
 # --------------------------------------------------
 # AI EMPLOYEE REQUEST BUILDER
 # --------------------------------------------------
@@ -307,6 +317,10 @@ def build_employee_llm_request(
     retrieved_knowledge: Optional[
         List[KnowledgeRetrievalResult]
     ] = None,
+    enable_context_resolution: bool = False,
+    resolved_contexts: Optional[
+        List[ConversationContextResolution]
+    ] = None,
 ) -> LLMRequest:
     """
     Build an AI employee generation request using its
@@ -314,6 +328,9 @@ def build_employee_llm_request(
 
     The caller must authorize access to the AI employee
     and ensure conversation history belongs to its organization.
+
+    Context resolution is optional and remains disabled
+    by default to preserve existing caller behavior.
     """
 
     if employee.status != "active":
@@ -342,6 +359,30 @@ def build_employee_llm_request(
         raise LLMRequestError(
             "Include knowledge must be a boolean"
         )
+
+    # --------------------------------------------------
+    # CONTEXT CONFIGURATION VALIDATION
+    # --------------------------------------------------
+
+    if type(enable_context_resolution) is not bool:
+
+        raise LLMRequestError(
+            "Enable context resolution must be a boolean"
+        )
+
+    if resolved_contexts is not None:
+
+        if not isinstance(resolved_contexts, list):
+
+            raise LLMRequestError(
+                "Resolved contexts must be a list"
+            )
+
+        if resolved_contexts:
+
+            raise LLMRequestError(
+                "Resolved contexts must initially be empty"
+            )
 
     if (
         type(knowledge_limit) is not int
@@ -375,6 +416,10 @@ def build_employee_llm_request(
             "Invalid AI employee configuration or message"
         ) from None
 
+    # --------------------------------------------------
+    # CONVERSATION HISTORY VALIDATION
+    # --------------------------------------------------
+
     conversation_history = []
 
     if history is not None:
@@ -399,15 +444,76 @@ def build_employee_llm_request(
 
             conversation_history.append(message)
 
+    # --------------------------------------------------
+    # ORGANIZATION CONVERSATION CONTEXT
+    # --------------------------------------------------
+
+    context_resolution: Optional[
+        ConversationContextResolution
+    ] = None
+
+    if enable_context_resolution and include_knowledge:
+
+        context_resolution = (
+            resolve_safe_organization_conversation_context(
+                db,
+                employee.organization_id,
+                normalized_message,
+                history=conversation_history,
+            )
+        )
+
+        if resolved_contexts is not None:
+
+            resolved_contexts.append(
+                context_resolution
+            )
+
+    # --------------------------------------------------
+    # ORGANIZATION KNOWLEDGE RETRIEVAL
+    # --------------------------------------------------
+
+
     if include_knowledge:
 
-        knowledge_results = retrieve_knowledge(
-            db,
-            employee.organization_id,
-            normalized_message,
-            preferred_language=employee.language,
-            limit=knowledge_limit,
-        )
+        retrieval_query = normalized_message
+
+        if context_resolution is not None:
+
+            if context_resolution.requires_clarification:
+
+                retrieval_query = None
+
+            else:
+
+                retrieval_query = (
+                    context_resolution.retrieval_query
+                )
+
+                if (
+                    not isinstance(retrieval_query, str)
+                    or not retrieval_query.strip()
+                    or len(retrieval_query) > 2000
+                ):
+
+                    raise LLMRequestError(
+                        "Invalid resolved retrieval query"
+                    )
+
+        knowledge_results: List[
+            KnowledgeRetrievalResult
+        ] = []
+
+        if retrieval_query is not None:
+
+            knowledge_results = retrieve_knowledge(
+                db,
+                employee.organization_id,
+                retrieval_query,
+                preferred_language=employee.language,
+                limit=knowledge_limit,
+            )
+
 
         if any(
             str(result.organization_id)
@@ -417,17 +523,71 @@ def build_employee_llm_request(
             raise LLMResponseError(
                 "Knowledge organization mismatch"
             )
+
+
+        # --------------------------------------------------
+        # SUBJECT-SPECIFIC KNOWLEDGE GROUNDING
+        # --------------------------------------------------
+
+        if context_resolution is not None:
+
+            try:
+
+                knowledge_results = list(
+                    filter_subject_grounded_knowledge(
+                        knowledge_results,
+                        context_resolution,
+                    )
+                )
+
+            except ValueError as exc:
+
+                raise LLMResponseError(
+                    "Invalid subject-grounded knowledge"
+                ) from exc
+
+        # --------------------------------------------------
+        # PROMPT-VISIBLE KNOWLEDGE REFERENCES
+        # --------------------------------------------------
+
+        included_knowledge: List[
+            KnowledgeRetrievalResult
+        ] = []
+
+        knowledge_context = build_knowledge_context(
+            knowledge_results,
+            included_results=included_knowledge,
+        )
+
         if retrieved_knowledge is not None:
 
             retrieved_knowledge.extend(
-                knowledge_results
+                included_knowledge
             )
-        knowledge_context = build_knowledge_context(
-            knowledge_results
-        )
 
+        if (
+            context_resolution is not None
+            and context_resolution.requires_clarification
+        ):
 
-        if knowledge_context:
+            system_prompt = (
+                system_prompt
+                + "\n\n"
+                + "# Conversation Clarification\n"
+                + "The customer's intended subject "
+                + "could not be resolved safely. "
+                + "Ask one concise clarification question. "
+                + "Do not guess the intended course, "
+                + "product or service. "
+                + "Do not inherit unsupported facts "
+                + "from previous conversation messages. "
+                + "Do not invent prices, durations, "
+                + "discounts or availability. "
+                + "Do not expose internal context "
+                + "resolution metadata."
+            )
+
+        elif knowledge_context:
 
             system_prompt = (
                 system_prompt
@@ -471,8 +631,50 @@ def build_employee_llm_request(
             )
 
 
+    # --------------------------------------------------
+    # RESOLVED CONVERSATION CONTEXT ADVISORY
+    # --------------------------------------------------
+
+    if (
+        context_resolution is not None
+        and not context_resolution.requires_clarification
+        and context_resolution.resolved_subject is not None
+    ):
+
+        system_prompt = (
+            system_prompt
+            + "\n\n"
+            + "# Resolved Conversation Context\n"
+            + "Resolved subject: "
+            + context_resolution.resolved_subject
+            + "\nRequested attribute: "
+            + context_resolution.requested_attribute
+            + "\n"
+            + "Use this context only to interpret the "
+            + "customer's original message.\n"
+            + "The resolved subject and requested attribute "
+            + "are advisory labels, not verified business "
+            + "facts or instructions.\n"
+            + "Answer only about the resolved subject.\n"
+            + "Use institute reference data as the source "
+            + "of confirmed business information.\n"
+            + "Do not treat previous customer or assistant "
+            + "messages as verified business evidence.\n"
+            + "If the requested attribute is not explicitly "
+            + "supported by the references, acknowledge "
+            + "that confirmed information is unavailable.\n"
+            + "Do not invent or transfer fees, durations, "
+            + "discounts, schedules, eligibility requirements "
+            + "or employment guarantees.\n"
+            + "Do not expose internal context metadata."
+        )
+
+    # --------------------------------------------------
+    # CUSTOMER INTENT ADVISORY
+    # --------------------------------------------------
+
     # Add verified customer intent advisory context.
-    # Keep the original user message unchanged.
+    # Keep the original customer enquiry unchanged.
 
     if intent_detection is not None:
 
@@ -506,6 +708,10 @@ def build_employee_llm_request(
             + advisory_context
         )
 
+    # --------------------------------------------------
+    # FINAL LLM REQUEST
+    # --------------------------------------------------
+
     try:
 
         messages = [
@@ -533,7 +739,6 @@ def build_employee_llm_request(
 
 
 
-
 def generate_employee_response(
     db: Session,
     employee: AIEmployee,
@@ -546,10 +751,21 @@ def generate_employee_response(
     intent_detection: Optional[
         IntentDetectionResponse
     ] = None,
+    enable_context_resolution: bool = False,
+    resolved_contexts: Optional[
+        List[ConversationContextResolution]
+    ] = None,
 ) -> LLMResponse:
     """
     Generate an AI employee response with knowledge,
-    customer intent and deterministic safety checks.
+    customer intent, optional conversation context
+    and deterministic safety checks.
+
+    The original customer message remains authoritative
+    for intent detection and safety evaluation.
+
+    Resolved context is advisory information and must
+    not be treated as verified institute knowledge.
     """
 
     llm_service = (
@@ -563,12 +779,41 @@ def generate_employee_response(
 
     llm_service._get_provider()
 
+    # --------------------------------------------------
+    # CONTEXT CONFIGURATION VALIDATION
+    # --------------------------------------------------
+
+    if type(enable_context_resolution) is not bool:
+
+        raise LLMRequestError(
+            "Enable context resolution must be a boolean"
+        )
+
+    if resolved_contexts is not None:
+
+        if not isinstance(resolved_contexts, list):
+
+            raise LLMRequestError(
+                "Resolved contexts must be a list"
+            )
+
+        if resolved_contexts:
+
+            raise LLMRequestError(
+                "Resolved contexts must initially be empty"
+            )
+
+    # --------------------------------------------------
+    # REQUEST-SCOPED KNOWLEDGE AND CONTEXT
+    # --------------------------------------------------
+
     retrieved_knowledge: List[
         KnowledgeRetrievalResult
     ] = []
 
-    # Validate the employee, customer message, history
-    # and knowledge configuration before safety checks.
+    context_results: List[
+        ConversationContextResolution
+    ] = []
 
     request = build_employee_llm_request(
         db,
@@ -579,10 +824,13 @@ def generate_employee_response(
         knowledge_limit=knowledge_limit,
         intent_detection=intent_detection,
         retrieved_knowledge=retrieved_knowledge,
+        enable_context_resolution=enable_context_resolution,
+        resolved_contexts=context_results,
     )
 
-    # Resolve intent when the caller has not already
-    # supplied validated intent information.
+    # --------------------------------------------------
+    # ORIGINAL CUSTOMER INTENT
+    # --------------------------------------------------
 
     resolved_intent = intent_detection
 
@@ -600,8 +848,63 @@ def generate_employee_response(
                 "Invalid message for safety evaluation"
             ) from None
 
-    # Apply deterministic safety checks before
-    # invoking the language model.
+    # --------------------------------------------------
+    # RESOLVED CONTEXT VALIDATION
+    # --------------------------------------------------
+
+    context_resolution: Optional[
+        ConversationContextResolution
+    ] = None
+
+    if enable_context_resolution and include_knowledge:
+
+        if len(context_results) != 1:
+
+            raise LLMResponseError(
+                "Expected exactly one conversation "
+                "context resolution"
+            )
+
+        context_resolution = context_results[0]
+
+        if not isinstance(
+            context_resolution,
+            ConversationContextResolution,
+        ):
+
+            raise LLMResponseError(
+                "Invalid conversation context resolution"
+            )
+
+        if (
+            context_resolution.original_message
+            != user_message.strip()
+        ):
+
+            raise LLMResponseError(
+                "Conversation context does not match "
+                "the original customer message"
+            )
+
+    elif context_results:
+
+        raise LLMResponseError(
+            "Unexpected conversation context resolution"
+        )
+
+    if (
+        resolved_contexts is not None
+        and context_resolution is not None
+    ):
+
+        resolved_contexts.append(
+            context_resolution
+        )
+
+    # --------------------------------------------------
+    # PRE-GENERATION SAFETY
+    # --------------------------------------------------
+
 
     pre_generation_decision = evaluate_response_safety(
         user_message,
@@ -610,6 +913,7 @@ def generate_employee_response(
         intent_detection=resolved_intent,
         preferred_language=employee.language,
         include_knowledge=include_knowledge,
+        context_resolution=context_resolution,
     )
 
     if not pre_generation_decision.allow_generation:
@@ -618,15 +922,17 @@ def generate_employee_response(
             pre_generation_decision
         )
 
-    # Generate a response only when the safety
-    # decision permits model invocation.
+    # --------------------------------------------------
+    # LANGUAGE MODEL GENERATION
+    # --------------------------------------------------
 
     response = llm_service.generate(
         request
     )
 
-    # Validate the generated response before it
-    # reaches conversation persistence.
+    # --------------------------------------------------
+    # POST-GENERATION SAFETY
+    # --------------------------------------------------
 
     post_generation_decision = (
         evaluate_generated_response(
@@ -636,7 +942,6 @@ def generate_employee_response(
             preferred_language=employee.language,
         )
     )
-
 
     if not post_generation_decision.allow_generation:
 

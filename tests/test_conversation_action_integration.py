@@ -1563,3 +1563,2014 @@ def test_real_qualification_counts_only_customer_messages(
         db,
         resources,
     ) == 1
+
+# --------------------------------------------------
+# REAL POSTGRESQL CONTEXT METADATA PERSISTENCE
+# --------------------------------------------------
+
+from app.schemas.conversation_context import (
+    ConversationContextResolution,
+)
+
+from app.schemas.context_metadata import (
+    ConversationContextMetadata,
+)
+
+from app.schemas.llm import (
+    LLMAttemptedGeneration,
+)
+
+from app.services.response_safety import (
+    SAFETY_PROVIDER,
+    SAFETY_MODEL,
+)
+
+from sqlalchemy import text
+
+
+def make_db_context_prepared(
+    db,
+    resources,
+    llm_response,
+    mode="follow_up",
+):
+
+    content = "How long is it?"
+
+    resolution = None
+
+    response = llm_response
+
+    if mode in {
+        "follow_up",
+        "post_generation_safety",
+    }:
+
+        resolution = ConversationContextResolution(
+            original_message=content,
+            retrieval_query="Python course duration",
+            resolution_type="subject_follow_up",
+            resolved_subject="Python",
+            previous_subject="Python",
+            requested_attribute="duration",
+            subject_source="conversation_history",
+            history_messages_used=2,
+        )
+
+    elif mode == "topic_switch":
+
+        content = "What about Java?"
+
+        resolution = ConversationContextResolution(
+            original_message=content,
+            retrieval_query="Java course duration",
+            resolution_type="topic_switch",
+            resolved_subject="Java",
+            previous_subject="Python",
+            requested_attribute="duration",
+            subject_source="current_message",
+            history_messages_used=2,
+        )
+
+    elif mode == "standalone":
+
+        content = "What is the Python course fee?"
+
+        resolution = ConversationContextResolution(
+            original_message=content,
+            retrieval_query=content,
+            resolution_type="standalone",
+            resolved_subject="Python",
+            requested_attribute="fee",
+            subject_source="current_message",
+            history_messages_used=0,
+        )
+
+    elif mode in {
+        "ambiguous",
+        "unresolved",
+    }:
+
+        resolution = ConversationContextResolution(
+            original_message=content,
+            resolution_type=mode,
+            requested_attribute="duration",
+            history_messages_used=2,
+            requires_clarification=True,
+        )
+
+        response = LLMResponse(
+            content=(
+                "Could you please clarify which "
+                "course or service you are "
+                "asking about?"
+            ),
+            provider=SAFETY_PROVIDER,
+            model=SAFETY_MODEL,
+            finish_reason="stop",
+            usage=None,
+            attempted_generation=None,
+        )
+
+    elif mode in {
+        "legacy",
+        "knowledge_disabled",
+    }:
+
+        pass
+
+    else:
+
+        raise ValueError(
+            "Unsupported database test mode"
+        )
+
+    if mode == "post_generation_safety":
+
+        response = LLMResponse(
+            content=(
+                "Please contact the institute staff."
+            ),
+            provider=SAFETY_PROVIDER,
+            model=SAFETY_MODEL,
+            finish_reason="stop",
+            usage=None,
+            attempted_generation=LLMAttemptedGeneration(
+                provider=llm_response.provider,
+                model=llm_response.model,
+                finish_reason="length",
+                usage=llm_response.usage,
+            ),
+        )
+
+    prepared = prepare_generation(
+        db,
+        resources,
+        response,
+        content=content,
+    )
+
+    history_count = (
+        resolution.history_messages_used
+        if resolution is not None
+        else 0
+    )
+
+    return replace(
+        prepared,
+        history_messages_used=history_count,
+        knowledge_enabled=(
+            mode != "knowledge_disabled"
+        ),
+        context_resolution=resolution,
+    )
+
+
+# --------------------------------------------------
+# ENABLED CONTEXT JSONB PERSISTENCE
+# --------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "mode,subject,previous_subject,attribute",
+    [
+        (
+            "follow_up",
+            "Python",
+            "Python",
+            "duration",
+        ),
+        (
+            "topic_switch",
+            "Java",
+            "Python",
+            "duration",
+        ),
+        (
+            "standalone",
+            "Python",
+            None,
+            "fee",
+        ),
+    ],
+)
+def test_real_context_jsonb_persistence(
+    db,
+    conversation_resources,
+    llm_response,
+    mode,
+    subject,
+    previous_subject,
+    attribute,
+):
+
+    resources = conversation_resources
+
+    prepared = make_db_context_prepared(
+        db,
+        resources,
+        llm_response,
+        mode=mode,
+    )
+
+    result = engine.persist_conversation_generation(
+        db,
+        prepared,
+    )
+
+    assert_persisted_response(
+        db,
+        resources,
+        result,
+    )
+
+    expected = (
+        ConversationContextMetadata.from_resolution(
+            prepared.context_resolution
+        )
+    )
+
+    db.expire_all()
+
+    stored_user = db.get(
+        Message,
+        result.user_message.id,
+    )
+
+    stored_assistant = db.get(
+        Message,
+        result.assistant_message.id,
+    )
+
+    assert stored_user.content == (
+        prepared.user_content
+    )
+
+    assert stored_assistant.content == (
+        prepared.response.content
+    )
+
+    assert result.generation.context_resolution == (
+        expected
+    )
+
+    stored_context = stored_assistant.metadata_[
+        "context_resolution"
+    ]
+
+    assert stored_context == expected.model_dump(
+        mode="json"
+    )
+
+    assert stored_context["resolved_subject"] == (
+        subject
+    )
+
+    assert stored_context["previous_subject"] == (
+        previous_subject
+    )
+
+    assert stored_context["requested_attribute"] == (
+        attribute
+    )
+
+    assert stored_context[
+        "requires_clarification"
+    ] is False
+
+    assert stored_assistant.metadata_ == (
+        result.assistant_message.metadata
+    )
+
+    assert stored_assistant.metadata_ == {
+        "generated_by_ai": True,
+        **result.generation.model_dump(
+            mode="json"
+        ),
+    }
+
+    assert "context_resolution" not in (
+        stored_user.metadata_
+    )
+
+    assert count_messages(
+        db,
+        resources,
+    ) == 2
+
+    assert count_actions(
+        db,
+        resources,
+    ) == 1
+
+
+# --------------------------------------------------
+# LEGACY DATABASE METADATA COMPATIBILITY
+# --------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "mode",
+    [
+        "legacy",
+        "knowledge_disabled",
+    ],
+)
+def test_real_context_legacy_jsonb_persistence(
+    db,
+    conversation_resources,
+    llm_response,
+    mode,
+):
+
+    resources = conversation_resources
+
+    prepared = make_db_context_prepared(
+        db,
+        resources,
+        llm_response,
+        mode=mode,
+    )
+
+    result = engine.persist_conversation_generation(
+        db,
+        prepared,
+    )
+
+    assert_persisted_response(
+        db,
+        resources,
+        result,
+    )
+
+    db.expire_all()
+
+    stored = db.get(
+        Message,
+        result.assistant_message.id,
+    )
+
+    assert result.generation.context_resolution is None
+
+    assert "context_resolution" not in (
+        stored.metadata_
+    )
+
+    assert "context_resolution" not in (
+        result.generation.model_dump(
+            mode="json"
+        )
+    )
+
+    assert stored.metadata_ == {
+        "generated_by_ai": True,
+        **result.generation.model_dump(
+            mode="json"
+        ),
+    }
+
+    assert stored.metadata_[
+        "knowledge_enabled"
+    ] is (
+        mode != "knowledge_disabled"
+    )
+
+    assert "attempted_generation" in (
+        stored.metadata_
+    )
+
+    assert stored.metadata_[
+        "attempted_generation"
+    ] is None
+
+    assert count_messages(
+        db,
+        resources,
+    ) == 2
+
+
+# --------------------------------------------------
+# DETERMINISTIC CLARIFICATION PERSISTENCE
+# --------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "mode",
+    [
+        "ambiguous",
+        "unresolved",
+    ],
+)
+def test_real_context_clarification_jsonb(
+    db,
+    conversation_resources,
+    llm_response,
+    mode,
+):
+
+    resources = conversation_resources
+
+    prepared = make_db_context_prepared(
+        db,
+        resources,
+        llm_response,
+        mode=mode,
+    )
+
+    result = engine.persist_conversation_generation(
+        db,
+        prepared,
+    )
+
+    assert_persisted_response(
+        db,
+        resources,
+        result,
+    )
+
+    db.expire_all()
+
+    stored = db.get(
+        Message,
+        result.assistant_message.id,
+    )
+
+    metadata = stored.metadata_
+
+    context_metadata = metadata[
+        "context_resolution"
+    ]
+
+    assert metadata["generated_by_ai"] is False
+
+    assert metadata["provider"] == SAFETY_PROVIDER
+
+    assert metadata["model"] == SAFETY_MODEL
+
+    assert metadata["usage"] is None
+
+    assert metadata["attempted_generation"] is None
+
+    assert context_metadata[
+        "resolution_type"
+    ] == mode
+
+    assert context_metadata[
+        "requires_clarification"
+    ] is True
+
+    assert context_metadata[
+        "resolved_subject"
+    ] is None
+
+    assert stored.content == (
+        prepared.response.content
+    )
+
+    assert metadata == (
+        result.assistant_message.metadata
+    )
+
+    assert count_messages(
+        db,
+        resources,
+    ) == 2
+
+
+# --------------------------------------------------
+# POST-GENERATION SAFETY PERSISTENCE
+# --------------------------------------------------
+
+
+def test_real_context_post_generation_safety_jsonb(
+    db,
+    conversation_resources,
+    llm_response,
+):
+
+    resources = conversation_resources
+
+    prepared = make_db_context_prepared(
+        db,
+        resources,
+        llm_response,
+        mode="post_generation_safety",
+    )
+
+    result = engine.persist_conversation_generation(
+        db,
+        prepared,
+    )
+
+    assert_persisted_response(
+        db,
+        resources,
+        result,
+    )
+
+    db.expire_all()
+
+    stored = db.get(
+        Message,
+        result.assistant_message.id,
+    )
+
+    metadata = stored.metadata_
+
+    assert metadata["generated_by_ai"] is False
+
+    assert metadata["provider"] == SAFETY_PROVIDER
+
+    assert metadata["usage"] is None
+
+    attempted = metadata[
+        "attempted_generation"
+    ]
+
+    assert attempted["provider"] == (
+        llm_response.provider
+    )
+
+    assert attempted["model"] == (
+        llm_response.model
+    )
+
+    assert attempted["finish_reason"] == "length"
+
+    assert attempted["usage"] == (
+        llm_response.usage.model_dump(
+            mode="json"
+        )
+    )
+
+    assert metadata["context_resolution"][
+        "resolved_subject"
+    ] == "Python"
+
+    assert metadata["context_resolution"][
+        "requires_clarification"
+    ] is False
+
+    assert metadata == (
+        result.assistant_message.metadata
+    )
+
+
+# --------------------------------------------------
+# NATIVE POSTGRESQL JSONB VERIFICATION
+# --------------------------------------------------
+
+
+def test_real_context_native_jsonb_query(
+    db,
+    conversation_resources,
+    llm_response,
+):
+
+    resources = conversation_resources
+
+    prepared = make_db_context_prepared(
+        db,
+        resources,
+        llm_response,
+    )
+
+    result = engine.persist_conversation_generation(
+        db,
+        prepared,
+    )
+
+    # Obtain the actual mapped table and column names.
+    # This avoids assuming the Python attribute name
+    # is identical to the PostgreSQL column name.
+
+    table = Message.__table__
+
+    metadata_column = (
+        Message.metadata_.property.columns[0]
+    )
+
+    preparer = (
+        db.get_bind().dialect.identifier_preparer
+    )
+
+    table_name = preparer.format_table(table)
+
+    column_name = preparer.quote(
+        metadata_column.name
+    )
+
+    statement = text(
+        f"""
+        SELECT
+            pg_typeof({column_name})::text
+                AS storage_type,
+
+            jsonb_typeof(
+                {column_name}->'context_resolution'
+            ) AS context_type,
+
+            {column_name}->'context_resolution'
+                ->>'resolved_subject'
+                AS resolved_subject,
+
+            {column_name}->'context_resolution'
+                ->>'requested_attribute'
+                AS requested_attribute,
+
+            jsonb_typeof(
+                {column_name}->'context_resolution'
+                    ->'requires_clarification'
+            ) AS clarification_type,
+
+            jsonb_typeof(
+                {column_name}->'context_resolution'
+                    ->'history_messages_used'
+            ) AS history_count_type
+
+        FROM {table_name}
+
+        WHERE id = :message_id
+        """
+    )
+
+    row = db.execute(
+        statement,
+        {
+            "message_id": (
+                result.assistant_message.id
+            ),
+        },
+    ).mappings().one()
+
+    assert row["storage_type"] == "jsonb"
+
+    assert row["context_type"] == "object"
+
+    assert row["resolved_subject"] == "Python"
+
+    assert row["requested_attribute"] == "duration"
+
+    assert row["clarification_type"] == "boolean"
+
+    assert row["history_count_type"] == "number"
+
+
+# --------------------------------------------------
+# COMPACT DATABASE METADATA INTEGRITY
+# --------------------------------------------------
+
+
+def test_real_context_compact_jsonb_metadata(
+    db,
+    conversation_resources,
+    llm_response,
+):
+
+    resources = conversation_resources
+
+    prepared = make_db_context_prepared(
+        db,
+        resources,
+        llm_response,
+    )
+
+    result = engine.persist_conversation_generation(
+        db,
+        prepared,
+    )
+
+    db.expire_all()
+
+    stored = db.get(
+        Message,
+        result.assistant_message.id,
+    )
+
+    metadata = stored.metadata_[
+        "context_resolution"
+    ]
+
+    assert set(metadata) == {
+        "version",
+        "resolution_type",
+        "resolved_subject",
+        "previous_subject",
+        "requested_attribute",
+        "subject_source",
+        "history_messages_used",
+        "requires_clarification",
+    }
+
+    forbidden = {
+        "original_message",
+        "retrieval_query",
+        "history",
+        "knowledge_results",
+        "system_prompt",
+        "provider_request",
+        "api_key",
+    }
+
+    assert forbidden.isdisjoint(metadata)
+
+    reconstructed = (
+        ConversationContextMetadata.model_validate(
+            metadata
+        )
+    )
+
+    assert reconstructed == (
+        result.generation.context_resolution
+    )
+
+    assert reconstructed.model_dump(
+        mode="json"
+    ) == metadata
+
+# --------------------------------------------------
+# REAL POSTGRESQL CONTEXT TRANSACTION ATOMICITY
+# --------------------------------------------------
+
+from app.models.conversation import Conversation
+
+
+def snapshot_context_transaction(
+    db,
+    resources,
+    conversation_id,
+):
+
+    db.expire_all()
+
+    conversation = db.get(
+        Conversation,
+        conversation_id,
+    )
+
+    assert conversation is not None
+
+    return {
+        "message_count": count_messages(
+            db,
+            resources,
+        ),
+        "action_count": count_actions(
+            db,
+            resources,
+        ),
+        "updated_at": conversation.updated_at,
+        "summary": conversation.summary,
+        "summary_updated_at": (
+            conversation.summary_updated_at
+        ),
+        "status": conversation.status,
+    }
+
+
+def assert_context_transaction_unchanged(
+    db,
+    resources,
+    conversation_id,
+    before,
+):
+
+    after = snapshot_context_transaction(
+        db,
+        resources,
+        conversation_id,
+    )
+
+    assert after == before
+
+    assert db.is_active
+
+    assert db.execute(
+        text("SELECT 1")
+    ).scalar_one() == 1
+
+
+# --------------------------------------------------
+# FAILURE AFTER ACTUAL MESSAGE FLUSH
+# --------------------------------------------------
+
+
+def test_real_context_rollback_after_message_flush(
+    db,
+    conversation_resources,
+    llm_response,
+    monkeypatch,
+):
+
+    resources = conversation_resources
+
+    prepared = make_db_context_prepared(
+        db,
+        resources,
+        llm_response,
+    )
+
+    before = snapshot_context_transaction(
+        db,
+        resources,
+        prepared.conversation_id,
+    )
+
+    original_flush = db.flush
+
+    observed = {}
+
+    def fail_after_flush(
+        *args,
+        **kwargs,
+    ):
+
+        original_flush(
+            *args,
+            **kwargs,
+        )
+
+        # Inspect the real database transaction
+        # after SQLAlchemy has executed its writes.
+
+        with db.no_autoflush:
+
+            observed["message_count"] = (
+                count_messages(
+                    db,
+                    resources,
+                )
+            )
+
+            observed["action_count"] = (
+                count_actions(
+                    db,
+                    resources,
+                )
+            )
+
+        raise RuntimeError(
+            "Simulated failure after message flush"
+        )
+
+    with monkeypatch.context() as patch:
+
+        patch.setattr(
+            db,
+            "flush",
+            fail_after_flush,
+        )
+
+        with pytest.raises(
+            engine.ConversationPersistenceError
+        ):
+
+            engine.persist_conversation_generation(
+                db,
+                prepared,
+            )
+
+    assert observed["message_count"] == (
+        before["message_count"] + 2
+    )
+
+    assert observed["action_count"] == (
+        before["action_count"]
+    )
+
+    assert_context_transaction_unchanged(
+        db,
+        resources,
+        prepared.conversation_id,
+        before,
+    )
+
+
+# --------------------------------------------------
+# FAILURE AFTER ACTUAL ACTION PERSISTENCE
+# --------------------------------------------------
+
+
+def test_real_context_rollback_after_action(
+    db,
+    conversation_resources,
+    llm_response,
+    monkeypatch,
+):
+
+    resources = conversation_resources
+
+    prepared = make_db_context_prepared(
+        db,
+        resources,
+        llm_response,
+    )
+
+    before = snapshot_context_transaction(
+        db,
+        resources,
+        prepared.conversation_id,
+    )
+
+    original_persist_action = (
+        engine.persist_conversation_action
+    )
+
+    observed = {}
+
+    def fail_after_action(
+        *args,
+        **kwargs,
+    ):
+
+        original_persist_action(
+            *args,
+            **kwargs,
+        )
+
+        # Ensure pending action changes have
+        # actually reached PostgreSQL.
+
+        db.flush()
+
+        observed["message_count"] = (
+            count_messages(
+                db,
+                resources,
+            )
+        )
+
+        observed["action_count"] = (
+            count_actions(
+                db,
+                resources,
+            )
+        )
+
+        raise RuntimeError(
+            "Simulated failure after action persistence"
+        )
+
+    with monkeypatch.context() as patch:
+
+        patch.setattr(
+            engine,
+            "persist_conversation_action",
+            fail_after_action,
+        )
+
+        with pytest.raises(
+            engine.ConversationPersistenceError
+        ):
+
+            engine.persist_conversation_generation(
+                db,
+                prepared,
+            )
+
+    assert observed["message_count"] == (
+        before["message_count"] + 2
+    )
+
+    assert observed["action_count"] == (
+        before["action_count"] + 1
+    )
+
+    assert_context_transaction_unchanged(
+        db,
+        resources,
+        prepared.conversation_id,
+        before,
+    )
+
+
+# --------------------------------------------------
+# FAILURE IMMEDIATELY BEFORE FINAL COMMIT
+# --------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "mode",
+    [
+        "follow_up",
+        "topic_switch",
+        "ambiguous",
+        "post_generation_safety",
+        "legacy",
+    ],
+)
+def test_real_context_rollback_before_commit(
+    db,
+    conversation_resources,
+    llm_response,
+    monkeypatch,
+    mode,
+):
+
+    resources = conversation_resources
+
+    prepared = make_db_context_prepared(
+        db,
+        resources,
+        llm_response,
+        mode=mode,
+    )
+
+    before = snapshot_context_transaction(
+        db,
+        resources,
+        prepared.conversation_id,
+    )
+
+    observed = {}
+
+    def fail_before_commit():
+
+        observed["message_count"] = (
+            count_messages(
+                db,
+                resources,
+            )
+        )
+
+        observed["action_count"] = (
+            count_actions(
+                db,
+                resources,
+            )
+        )
+
+        conversation = db.get(
+            Conversation,
+            prepared.conversation_id,
+        )
+
+        observed["updated_at"] = (
+            conversation.updated_at
+        )
+
+        raise RuntimeError(
+            "Simulated failure before final commit"
+        )
+
+    with monkeypatch.context() as patch:
+
+        patch.setattr(
+            db,
+            "commit",
+            fail_before_commit,
+        )
+
+        with pytest.raises(
+            engine.ConversationPersistenceError
+        ):
+
+            engine.persist_conversation_generation(
+                db,
+                prepared,
+            )
+
+    assert observed["message_count"] == (
+        before["message_count"] + 2
+    )
+
+    assert observed["action_count"] == (
+        before["action_count"] + 1
+    )
+
+    assert observed["updated_at"] > (
+        before["updated_at"]
+    )
+
+    assert_context_transaction_unchanged(
+        db,
+        resources,
+        prepared.conversation_id,
+        before,
+    )
+
+
+# --------------------------------------------------
+# INVALID CONTEXT MUST NOT MODIFY DATABASE
+# --------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "invalid_case",
+    [
+        "wrong_message",
+        "wrong_type",
+        "knowledge_disabled",
+        "excess_history",
+        "modified_resolution",
+    ],
+)
+def test_real_context_invalid_metadata_rollback(
+    db,
+    conversation_resources,
+    llm_response,
+    invalid_case,
+):
+
+    resources = conversation_resources
+
+    prepared = make_db_context_prepared(
+        db,
+        resources,
+        llm_response,
+    )
+
+    before = snapshot_context_transaction(
+        db,
+        resources,
+        prepared.conversation_id,
+    )
+
+    resolution = prepared.context_resolution
+
+    if invalid_case == "wrong_message":
+
+        prepared = replace(
+            prepared,
+            context_resolution=resolution.model_copy(
+                update={
+                    "original_message": (
+                        "What is the Java course fee?"
+                    ),
+                }
+            ),
+        )
+
+    elif invalid_case == "wrong_type":
+
+        prepared = replace(
+            prepared,
+            context_resolution=resolution.model_dump(),
+        )
+
+    elif invalid_case == "knowledge_disabled":
+
+        prepared = replace(
+            prepared,
+            knowledge_enabled=False,
+        )
+
+    elif invalid_case == "excess_history":
+
+        prepared = replace(
+            prepared,
+            history_messages_used=1,
+        )
+
+    else:
+
+        prepared = replace(
+            prepared,
+            context_resolution=resolution.model_copy(
+                update={
+                    "resolved_subject": None,
+                }
+            ),
+        )
+
+    with pytest.raises(
+        engine.ConversationValidationError
+    ):
+
+        engine.persist_conversation_generation(
+            db,
+            prepared,
+        )
+
+    assert_context_transaction_unchanged(
+        db,
+        resources,
+        prepared.conversation_id,
+        before,
+    )
+
+
+# --------------------------------------------------
+# SUCCESSFUL RETRY AFTER DATABASE ROLLBACK
+# --------------------------------------------------
+
+
+def test_real_context_retry_after_rollback(
+    db,
+    conversation_resources,
+    llm_response,
+    monkeypatch,
+):
+
+    resources = conversation_resources
+
+    prepared = make_db_context_prepared(
+        db,
+        resources,
+        llm_response,
+    )
+
+    before = snapshot_context_transaction(
+        db,
+        resources,
+        prepared.conversation_id,
+    )
+
+    observed = {}
+
+    def fail_before_commit():
+
+        observed["message_count"] = (
+            count_messages(
+                db,
+                resources,
+            )
+        )
+
+        observed["action_count"] = (
+            count_actions(
+                db,
+                resources,
+            )
+        )
+
+        raise RuntimeError(
+            "Simulated temporary persistence failure"
+        )
+
+    with monkeypatch.context() as patch:
+
+        patch.setattr(
+            db,
+            "commit",
+            fail_before_commit,
+        )
+
+        with pytest.raises(
+            engine.ConversationPersistenceError
+        ):
+
+            engine.persist_conversation_generation(
+                db,
+                prepared,
+            )
+
+    assert observed["message_count"] == (
+        before["message_count"] + 2
+    )
+
+    assert observed["action_count"] == (
+        before["action_count"] + 1
+    )
+
+    assert_context_transaction_unchanged(
+        db,
+        resources,
+        prepared.conversation_id,
+        before,
+    )
+
+    # Retry the same prepared generation after
+    # restoring the original commit implementation.
+
+    result = engine.persist_conversation_generation(
+        db,
+        prepared,
+    )
+
+    assert_persisted_response(
+        db,
+        resources,
+        result,
+    )
+
+    db.expire_all()
+
+    stored_user = db.get(
+        Message,
+        result.user_message.id,
+    )
+
+    stored_assistant = db.get(
+        Message,
+        result.assistant_message.id,
+    )
+
+    assert stored_user is not None
+
+    assert stored_assistant is not None
+
+    assert stored_user.content == (
+        prepared.user_content
+    )
+
+    assert stored_assistant.metadata_[
+        "context_resolution"
+    ] == (
+        ConversationContextMetadata.from_resolution(
+            prepared.context_resolution
+        ).model_dump(mode="json")
+    )
+
+    assert count_messages(
+        db,
+        resources,
+    ) == before["message_count"] + 2
+
+    assert count_actions(
+        db,
+        resources,
+    ) == before["action_count"] + 1
+
+    conversation = db.get(
+        Conversation,
+        prepared.conversation_id,
+    )
+
+    assert conversation.updated_at == (
+        result.assistant_message.created_at
+    )
+
+    assert conversation.summary is None
+
+    assert conversation.summary_updated_at is None
+
+# --------------------------------------------------
+# CONTEXT-AWARE TENANT ISOLATION
+# --------------------------------------------------
+
+
+def create_context_security_resources(
+    db,
+    organization=None,
+):
+
+    if organization is None:
+        organization = create_organization(db)
+
+    employee = create_employee(
+        db,
+        organization,
+    )
+
+    conversation = create_conversation(
+        db,
+        organization,
+        employee,
+    )
+
+    conversation.summary = (
+        "Previous security test summary"
+    )
+
+    conversation.summary_updated_at = (
+        datetime.now(timezone.utc)
+    )
+
+    conversation.updated_at = (
+        datetime.now(timezone.utc)
+    )
+
+    db.flush()
+
+    resources = SimpleNamespace(
+        organization=organization,
+        employee=employee,
+        conversation=conversation,
+        organization_id=organization.id,
+        employee_id=employee.id,
+        conversation_id=conversation.id,
+    )
+
+    db.commit()
+
+    return resources
+
+
+# --------------------------------------------------
+# CROSS-TENANT PERSISTENCE PROTECTION
+# --------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "field",
+    [
+        "organization_id",
+        "employee_id",
+        "conversation_id",
+    ],
+)
+def test_real_context_security_foreign_resource(
+    db,
+    conversation_resources,
+    llm_response,
+    field,
+):
+
+    resources = conversation_resources
+
+    foreign = create_context_security_resources(
+        db
+    )
+
+    assert resources.organization_id != (
+        foreign.organization_id
+    )
+
+    prepared = make_db_context_prepared(
+        db,
+        resources,
+        llm_response,
+    )
+
+    assert prepared.context_resolution is not None
+
+    original_before = snapshot_context_transaction(
+        db,
+        resources,
+        resources.conversation_id,
+    )
+
+    foreign_before = snapshot_context_transaction(
+        db,
+        foreign,
+        foreign.conversation_id,
+    )
+
+    invalid = replace(
+        prepared,
+        **{
+            field: getattr(
+                foreign,
+                field,
+            ),
+        },
+    )
+
+    with pytest.raises(
+        (
+            engine.ConversationNotFoundError,
+            engine.ConversationAccessError,
+        )
+    ):
+
+        engine.persist_conversation_generation(
+            db,
+            invalid,
+        )
+
+    assert_context_transaction_unchanged(
+        db,
+        resources,
+        resources.conversation_id,
+        original_before,
+    )
+
+    assert_context_transaction_unchanged(
+        db,
+        foreign,
+        foreign.conversation_id,
+        foreign_before,
+    )
+
+
+# --------------------------------------------------
+# SAME-ORGANIZATION EMPLOYEE OWNERSHIP
+# --------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "field",
+    [
+        "employee_id",
+        "conversation_id",
+    ],
+)
+def test_real_context_security_employee_mismatch(
+    db,
+    conversation_resources,
+    llm_response,
+    field,
+):
+
+    resources = conversation_resources
+
+    other = create_context_security_resources(
+        db,
+        organization=resources.organization,
+    )
+
+    assert resources.organization_id == (
+        other.organization_id
+    )
+
+    assert resources.employee_id != (
+        other.employee_id
+    )
+
+    prepared = make_db_context_prepared(
+        db,
+        resources,
+        llm_response,
+    )
+
+    original_before = snapshot_context_transaction(
+        db,
+        resources,
+        resources.conversation_id,
+    )
+
+    other_before = snapshot_context_transaction(
+        db,
+        other,
+        other.conversation_id,
+    )
+
+    invalid = replace(
+        prepared,
+        **{
+            field: getattr(
+                other,
+                field,
+            ),
+        },
+    )
+
+    with pytest.raises(
+        (
+            engine.ConversationNotFoundError,
+            engine.ConversationAccessError,
+        )
+    ):
+
+        engine.persist_conversation_generation(
+            db,
+            invalid,
+        )
+
+    assert_context_transaction_unchanged(
+        db,
+        resources,
+        resources.conversation_id,
+        original_before,
+    )
+
+    assert_context_transaction_unchanged(
+        db,
+        other,
+        other.conversation_id,
+        other_before,
+    )
+
+
+# --------------------------------------------------
+# NONEXISTENT RESOURCE PROTECTION
+# --------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "field",
+    [
+        "organization_id",
+        "employee_id",
+        "conversation_id",
+    ],
+)
+def test_real_context_security_missing_resource(
+    db,
+    conversation_resources,
+    llm_response,
+    field,
+):
+
+    resources = conversation_resources
+
+    prepared = make_db_context_prepared(
+        db,
+        resources,
+        llm_response,
+    )
+
+    before = snapshot_context_transaction(
+        db,
+        resources,
+        resources.conversation_id,
+    )
+
+    invalid = replace(
+        prepared,
+        **{
+            field: uuid4(),
+        },
+    )
+
+    with pytest.raises(
+        engine.ConversationNotFoundError
+    ):
+
+        engine.persist_conversation_generation(
+            db,
+            invalid,
+        )
+
+    assert_context_transaction_unchanged(
+        db,
+        resources,
+        resources.conversation_id,
+        before,
+    )
+
+
+# --------------------------------------------------
+# STALE CONTEXT TIMESTAMP PROTECTION
+# --------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "mode",
+    [
+        "follow_up",
+        "topic_switch",
+        "ambiguous",
+        "post_generation_safety",
+    ],
+)
+def test_real_context_security_stale_timestamp(
+    db,
+    conversation_resources,
+    llm_response,
+    mode,
+):
+
+    resources = conversation_resources
+
+    prepared = make_db_context_prepared(
+        db,
+        resources,
+        llm_response,
+        mode=mode,
+    )
+
+    conversation = get_conversation(
+        db,
+        resources,
+    )
+
+    conversation.updated_at = (
+        prepared.conversation_updated_at
+        + timedelta(seconds=1)
+    )
+
+    conversation.summary = (
+        "Updated conversation summary"
+    )
+
+    conversation.summary_updated_at = (
+        conversation.updated_at
+    )
+
+    db.commit()
+
+    before = snapshot_context_transaction(
+        db,
+        resources,
+        resources.conversation_id,
+    )
+
+    assert before["updated_at"] != (
+        prepared.conversation_updated_at
+    )
+
+    with pytest.raises(
+        engine.ConversationConflictError
+    ):
+
+        engine.persist_conversation_generation(
+            db,
+            prepared,
+        )
+
+    assert_context_transaction_unchanged(
+        db,
+        resources,
+        resources.conversation_id,
+        before,
+    )
+
+
+# --------------------------------------------------
+# REPEATED PREPARED GENERATION PROTECTION
+# --------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "mode",
+    [
+        "follow_up",
+        "ambiguous",
+    ],
+)
+def test_real_context_security_repeated_generation(
+    db,
+    conversation_resources,
+    llm_response,
+    mode,
+):
+
+    resources = conversation_resources
+
+    prepared = make_db_context_prepared(
+        db,
+        resources,
+        llm_response,
+        mode=mode,
+    )
+
+    first = engine.persist_conversation_generation(
+        db,
+        prepared,
+    )
+
+    assert_persisted_response(
+        db,
+        resources,
+        first,
+    )
+
+    before = snapshot_context_transaction(
+        db,
+        resources,
+        resources.conversation_id,
+    )
+
+    assert before["message_count"] == 2
+
+    assert before["action_count"] == 1
+
+    with pytest.raises(
+        engine.ConversationConflictError
+    ):
+
+        engine.persist_conversation_generation(
+            db,
+            prepared,
+        )
+
+    assert_context_transaction_unchanged(
+        db,
+        resources,
+        resources.conversation_id,
+        before,
+    )
+
+    db.expire_all()
+
+    stored_user = db.get(
+        Message,
+        first.user_message.id,
+    )
+
+    stored_assistant = db.get(
+        Message,
+        first.assistant_message.id,
+    )
+
+    stored_action = db.get(
+        AIAction,
+        first.ai_action.id,
+    )
+
+    assert stored_user is not None
+
+    assert stored_assistant is not None
+
+    assert stored_action is not None
+
+    assert stored_assistant.metadata_ == (
+        first.assistant_message.metadata
+    )
+
+
+# --------------------------------------------------
+# INACTIVE EMPLOYEE PROTECTION
+# --------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "status",
+    [
+        "draft",
+        "paused",
+    ],
+)
+def test_real_context_security_inactive_employee(
+    db,
+    conversation_resources,
+    llm_response,
+    status,
+):
+
+    resources = conversation_resources
+
+    prepared = make_db_context_prepared(
+        db,
+        resources,
+        llm_response,
+    )
+
+    resources.employee.status = status
+
+    db.commit()
+
+    before = snapshot_context_transaction(
+        db,
+        resources,
+        resources.conversation_id,
+    )
+
+    with pytest.raises(
+        engine.ConversationStateError
+    ):
+
+        engine.persist_conversation_generation(
+            db,
+            prepared,
+        )
+
+    assert_context_transaction_unchanged(
+        db,
+        resources,
+        resources.conversation_id,
+        before,
+    )
+
+    assert resources.employee.status == status
+
+
+# --------------------------------------------------
+# CLOSED CONVERSATION PROTECTION
+# --------------------------------------------------
+
+
+def test_real_context_security_closed_conversation(
+    db,
+    conversation_resources,
+    llm_response,
+):
+
+    resources = conversation_resources
+
+    prepared = make_db_context_prepared(
+        db,
+        resources,
+        llm_response,
+    )
+
+    conversation = get_conversation(
+        db,
+        resources,
+    )
+
+    conversation.status = "closed"
+
+    db.commit()
+
+    before = snapshot_context_transaction(
+        db,
+        resources,
+        resources.conversation_id,
+    )
+
+    with pytest.raises(
+        engine.ConversationStateError
+    ):
+
+        engine.persist_conversation_generation(
+            db,
+            prepared,
+        )
+
+    assert_context_transaction_unchanged(
+        db,
+        resources,
+        resources.conversation_id,
+        before,
+    )
+
+    assert get_conversation(
+        db,
+        resources,
+    ).status == "closed"
+
+
+# --------------------------------------------------
+# RECOVERY AFTER STALE GENERATION REJECTION
+# --------------------------------------------------
+
+
+def test_real_context_security_fresh_preparation(
+    db,
+    conversation_resources,
+    llm_response,
+):
+
+    resources = conversation_resources
+
+    stale = make_db_context_prepared(
+        db,
+        resources,
+        llm_response,
+    )
+
+    conversation = get_conversation(
+        db,
+        resources,
+    )
+
+    conversation.updated_at = (
+        stale.conversation_updated_at
+        + timedelta(seconds=1)
+    )
+
+    db.commit()
+
+    before = snapshot_context_transaction(
+        db,
+        resources,
+        resources.conversation_id,
+    )
+
+    with pytest.raises(
+        engine.ConversationConflictError
+    ):
+
+        engine.persist_conversation_generation(
+            db,
+            stale,
+        )
+
+    assert_context_transaction_unchanged(
+        db,
+        resources,
+        resources.conversation_id,
+        before,
+    )
+
+    fresh = make_db_context_prepared(
+        db,
+        resources,
+        llm_response,
+    )
+
+    assert fresh.conversation_updated_at == (
+        before["updated_at"]
+    )
+
+    assert fresh.conversation_updated_at != (
+        stale.conversation_updated_at
+    )
+
+    result = engine.persist_conversation_generation(
+        db,
+        fresh,
+    )
+
+    assert_persisted_response(
+        db,
+        resources,
+        result,
+    )
+
+    db.expire_all()
+
+    stored = db.get(
+        Message,
+        result.assistant_message.id,
+    )
+
+    assert stored is not None
+
+    assert stored.metadata_[
+        "context_resolution"
+    ] == (
+        ConversationContextMetadata.from_resolution(
+            fresh.context_resolution
+        ).model_dump(mode="json")
+    )
+
+    assert count_messages(
+        db,
+        resources,
+    ) == before["message_count"] + 2
+
+    assert count_actions(
+        db,
+        resources,
+    ) == before["action_count"] + 1
+
+    assert get_conversation(
+        db,
+        resources,
+    ).updated_at == (
+        result.assistant_message.created_at
+    )

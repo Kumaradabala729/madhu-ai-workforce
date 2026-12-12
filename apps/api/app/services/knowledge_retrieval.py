@@ -659,25 +659,110 @@ def retrieve_knowledge(
 # --------------------------------------------------
 
 
+
 def build_knowledge_context(
     results: List[KnowledgeRetrievalResult],
     *,
     max_chars: int = DEFAULT_CONTEXT_LENGTH,
+    included_results: Optional[
+        List[KnowledgeRetrievalResult]
+    ] = None,
 ) -> str:
-    """Build bounded reference context for future AI responses."""
+    """
+    Build bounded reference context for AI responses.
+
+    Optionally collect the exact knowledge references
+    included in the generated context.
+
+    References excluded by the character budget must
+    not be treated as prompt-visible safety evidence.
+    """
+
+    # --------------------------------------------------
+    # CONTEXT LENGTH VALIDATION
+    # --------------------------------------------------
+
     if type(max_chars) is not int:
+
         raise ValueError(
             "Context length must be an integer"
         )
 
     if not 1 <= max_chars <= MAX_CONTEXT_LENGTH:
+
         raise ValueError(
             "Context length must be between 1 "
             f"and {MAX_CONTEXT_LENGTH}"
         )
 
+    # --------------------------------------------------
+    # INCLUDED REFERENCE COLLECTOR VALIDATION
+    # --------------------------------------------------
+
+    if included_results is not None:
+
+        if not isinstance(included_results, list):
+
+            raise ValueError(
+                "Included results must be a list"
+            )
+
+        if included_results is results:
+
+            raise ValueError(
+                "Included results cannot be "
+                "the input knowledge list"
+            )
+
+        if included_results:
+
+            raise ValueError(
+                "Included results must initially be empty"
+            )
+
+    # --------------------------------------------------
+    # KNOWLEDGE RESULT VALIDATION
+    # --------------------------------------------------
+
+    if not isinstance(results, list):
+
+        raise ValueError(
+            "Knowledge results must be a list"
+        )
+
     if not results:
+
         return ""
+
+    organization_id = None
+
+    for result in results:
+
+        if not isinstance(
+            result,
+            KnowledgeRetrievalResult,
+        ):
+
+            raise ValueError(
+                "Invalid knowledge retrieval result"
+            )
+
+        if organization_id is None:
+
+            organization_id = result.organization_id
+
+        elif (
+            result.organization_id
+            != organization_id
+        ):
+
+            raise ValueError(
+                "Knowledge context cannot mix organizations"
+            )
+
+    # --------------------------------------------------
+    # REFERENCE CONTEXT HEADER
+    # --------------------------------------------------
 
     header = (
         "# Institute Knowledge References\n"
@@ -687,17 +772,25 @@ def build_knowledge_context(
     )
 
     if len(header) > max_chars:
+
         return ""
 
     sections = [header]
-    current_length = len(header)
-    organization_id = results[0].organization_id
 
-    for index, result in enumerate(results, start=1):
-        if result.organization_id != organization_id:
-            raise ValueError(
-                "Knowledge context cannot mix organizations"
-            )
+    current_length = len(header)
+
+    accepted_results: List[
+        KnowledgeRetrievalResult
+    ] = []
+
+    # --------------------------------------------------
+    # BOUNDED REFERENCE CONSTRUCTION
+    # --------------------------------------------------
+
+    for index, result in enumerate(
+        results,
+        start=1,
+    ):
 
         source = result.source or "Not specified"
 
@@ -711,17 +804,49 @@ def build_knowledge_context(
             "Content:\n"
         )
 
-        block = metadata + result.content.strip()
+        block = (
+            metadata
+            + result.content.strip()
+        )
 
         required_length = len(block) + 2
 
-        if current_length + required_length > max_chars:
+        if (
+            current_length + required_length
+            > max_chars
+        ):
+
             continue
 
         sections.append(block)
+
+        accepted_results.append(result)
+
         current_length += required_length
 
-    if len(sections) == 1:
+    # --------------------------------------------------
+    # FINAL CONTEXT VALIDATION
+    # --------------------------------------------------
+
+    if not accepted_results:
+
         return ""
 
-    return "\n\n".join(sections)
+    context = "\n\n".join(sections)
+
+    if len(context) > max_chars:
+
+        raise ValueError(
+            "Knowledge context exceeds character limit"
+        )
+
+    # Publish the included references only after
+    # successful context construction.
+
+    if included_results is not None:
+
+        included_results.extend(
+            accepted_results
+        )
+
+    return context

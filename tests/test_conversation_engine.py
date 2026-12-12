@@ -3269,3 +3269,2293 @@ def test_persist_post_generation_attempt_metadata(
     assert assistant_message.metadata_ == metadata
 
     db.commit.assert_called_once()
+
+# --------------------------------------------------
+# CONTEXT-AWARE GENERATION PREPARATION
+# --------------------------------------------------
+
+from app.schemas.conversation_context import (
+    ConversationContextResolution,
+)
+
+from app.services.response_safety import (
+    SAFETY_PROVIDER,
+    SAFETY_MODEL,
+)
+
+
+def make_preparation_context(
+    original_message="How long is it?",
+    **overrides,
+):
+
+    values = {
+        "original_message": original_message,
+        "retrieval_query": "Python course duration",
+        "resolution_type": "subject_follow_up",
+        "resolved_subject": "Python",
+        "previous_subject": "Python",
+        "requested_attribute": "duration",
+        "subject_source": "conversation_history",
+        "history_messages_used": 2,
+        "requires_clarification": False,
+    }
+
+    values.update(overrides)
+
+    return ConversationContextResolution(
+        **values
+    )
+
+
+def make_preparation_history():
+
+    return [
+        LLMMessage(
+            role="user",
+            content="What is the Python course fee?",
+        ),
+        LLMMessage(
+            role="assistant",
+            content="The Python course fee is INR 15000.",
+        ),
+    ]
+
+
+def make_preparation_safety_response():
+
+    return LLMResponse(
+        content=(
+            "Could you please clarify which course "
+            "or service you are asking about?"
+        ),
+        provider=SAFETY_PROVIDER,
+        model=SAFETY_MODEL,
+        finish_reason="stop",
+        usage=None,
+    )
+
+
+def make_preparation_clarification(
+    original_message="How long is it?",
+):
+
+    return ConversationContextResolution(
+        original_message=original_message,
+        resolution_type="unresolved",
+        requested_attribute="duration",
+        history_messages_used=2,
+        requires_clarification=True,
+    )
+
+
+def configure_context_collection(
+    generation_mock,
+    response,
+    resolutions,
+):
+
+    def generate(*args, **kwargs):
+
+        assert kwargs["enable_context_resolution"] is True
+
+        collector = kwargs["resolved_contexts"]
+
+        assert isinstance(collector, list)
+
+        assert collector == []
+
+        collector.extend(resolutions)
+
+        return response
+
+    generation_mock.side_effect = generate
+
+
+# --------------------------------------------------
+# SUCCESSFUL CONTEXT COLLECTION
+# --------------------------------------------------
+
+
+def test_prepare_context_follow_up(
+    db,
+    context,
+    monkeypatch,
+):
+
+    request = ConversationGenerationRequest(
+        content="How long is it?",
+    )
+
+    history = make_preparation_history()
+
+    response = LLMResponse(
+        content="The Python course lasts three months.",
+        provider="mock",
+        model="test-model",
+        finish_reason="stop",
+    )
+
+    resolution = make_preparation_context()
+
+    context_mock, history_mock, generation_mock = (
+        mock_preparation_dependencies(
+            monkeypatch,
+            context,
+            response,
+            history,
+        )
+    )
+
+    configure_context_collection(
+        generation_mock,
+        response,
+        [resolution],
+    )
+
+    result = engine.prepare_conversation_generation(
+        db,
+        *context_args(context),
+        request,
+        enable_context_resolution=True,
+    )
+
+    assert result.context_resolution == resolution
+
+    assert result.user_content == request.content
+
+    assert result.response == response
+
+    assert result.history_messages_used == 2
+
+    assert result.knowledge_enabled is True
+
+    assert result.intent_detection == detect_intent(
+        request.content
+    )
+
+    context_mock.assert_called_once_with(
+        db,
+        *context_args(context),
+        lock_for_update=False,
+    )
+
+    history_mock.assert_called_once_with(
+        db,
+        *context_args(context),
+        history_limit=20,
+    )
+
+    generation_mock.assert_called_once()
+
+    args = generation_mock.call_args.args
+
+    kwargs = generation_mock.call_args.kwargs
+
+    assert args == (
+        db,
+        context.employee,
+        request.content,
+    )
+
+    assert kwargs["history"] == history
+
+    assert kwargs["include_knowledge"] is True
+
+    assert kwargs["knowledge_limit"] == 5
+
+    assert kwargs["enable_context_resolution"] is True
+
+    assert kwargs["intent_detection"] == detect_intent(
+        request.content
+    )
+
+    db.add_all.assert_not_called()
+
+    db.flush.assert_not_called()
+
+    db.commit.assert_not_called()
+
+    db.rollback.assert_not_called()
+
+
+def test_prepare_context_topic_switch(
+    db,
+    context,
+    monkeypatch,
+    llm_response,
+):
+
+    request = ConversationGenerationRequest(
+        content="What about Java?",
+    )
+
+    resolution = make_preparation_context(
+        original_message=request.content,
+        retrieval_query="Java course fee",
+        resolution_type="topic_switch",
+        resolved_subject="Java",
+        previous_subject="Python",
+        requested_attribute="fee",
+        subject_source="current_message",
+    )
+
+    _, _, generation_mock = (
+        mock_preparation_dependencies(
+            monkeypatch,
+            context,
+            llm_response,
+            make_preparation_history(),
+        )
+    )
+
+    configure_context_collection(
+        generation_mock,
+        llm_response,
+        [resolution],
+    )
+
+    result = engine.prepare_conversation_generation(
+        db,
+        *context_args(context),
+        request,
+        enable_context_resolution=True,
+    )
+
+    assert result.context_resolution == resolution
+
+    assert (
+        result.context_resolution.resolved_subject
+        == "Java"
+    )
+
+    assert (
+        result.context_resolution.previous_subject
+        == "Python"
+    )
+
+    assert result.user_content == "What about Java?"
+
+    assert result.intent_detection == detect_intent(
+        request.content
+    )
+
+    db.add_all.assert_not_called()
+
+    db.commit.assert_not_called()
+
+
+def test_prepare_context_standalone(
+    db,
+    context,
+    request_data,
+    llm_response,
+    monkeypatch,
+):
+
+    resolution = ConversationContextResolution(
+        original_message=request_data.content,
+        retrieval_query=request_data.content,
+        resolution_type="standalone",
+        resolved_subject="Python",
+        requested_attribute="fee",
+        subject_source="current_message",
+        history_messages_used=0,
+    )
+
+    _, _, generation_mock = (
+        mock_preparation_dependencies(
+            monkeypatch,
+            context,
+            llm_response,
+            [],
+        )
+    )
+
+    configure_context_collection(
+        generation_mock,
+        llm_response,
+        [resolution],
+    )
+
+    result = engine.prepare_conversation_generation(
+        db,
+        *context_args(context),
+        request_data,
+        enable_context_resolution=True,
+    )
+
+    assert result.context_resolution == resolution
+
+    assert result.history_messages_used == 0
+
+    assert result.user_content == request_data.content
+
+    db.add_all.assert_not_called()
+
+    db.commit.assert_not_called()
+
+
+def test_prepare_context_clarification(
+    db,
+    context,
+    monkeypatch,
+):
+
+    request = ConversationGenerationRequest(
+        content="How long is it?",
+    )
+
+    resolution = make_preparation_clarification()
+
+    response = make_preparation_safety_response()
+
+    _, _, generation_mock = (
+        mock_preparation_dependencies(
+            monkeypatch,
+            context,
+            response,
+            make_preparation_history(),
+        )
+    )
+
+    configure_context_collection(
+        generation_mock,
+        response,
+        [resolution],
+    )
+
+    result = engine.prepare_conversation_generation(
+        db,
+        *context_args(context),
+        request,
+        enable_context_resolution=True,
+    )
+
+    assert result.context_resolution == resolution
+
+    assert (
+        result.context_resolution.requires_clarification
+        is True
+    )
+
+    assert result.response.provider == SAFETY_PROVIDER
+
+    assert result.response.usage is None
+
+    assert result.response.attempted_generation is None
+
+    assert result.user_content == request.content
+
+    db.add_all.assert_not_called()
+
+    db.commit.assert_not_called()
+
+
+# --------------------------------------------------
+# BACKWARD COMPATIBILITY
+# --------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "explicit_flag",
+    [False, True],
+)
+def test_prepare_context_disabled_compatibility(
+    db,
+    context,
+    request_data,
+    llm_response,
+    monkeypatch,
+    explicit_flag,
+):
+
+    history = make_preparation_history()
+
+    _, _, generation_mock = (
+        mock_preparation_dependencies(
+            monkeypatch,
+            context,
+            llm_response,
+            history,
+        )
+    )
+
+    options = {}
+
+    if explicit_flag:
+
+        options["enable_context_resolution"] = False
+
+    result = engine.prepare_conversation_generation(
+        db,
+        *context_args(context),
+        request_data,
+        **options,
+    )
+
+    assert result.context_resolution is None
+
+    generation_mock.assert_called_once_with(
+        db,
+        context.employee,
+        request_data.content,
+        history=history,
+        include_knowledge=True,
+        knowledge_limit=5,
+        service=None,
+        intent_detection=detect_intent(
+            request_data.content
+        ),
+    )
+
+    db.add_all.assert_not_called()
+
+    db.commit.assert_not_called()
+
+
+def test_prepare_context_without_knowledge(
+    db,
+    context,
+    llm_response,
+    monkeypatch,
+):
+
+    request = ConversationGenerationRequest(
+        content="How long is it?",
+        include_knowledge=False,
+    )
+
+    history = make_preparation_history()
+
+    _, _, generation_mock = (
+        mock_preparation_dependencies(
+            monkeypatch,
+            context,
+            llm_response,
+            history,
+        )
+    )
+
+    result = engine.prepare_conversation_generation(
+        db,
+        *context_args(context),
+        request,
+        enable_context_resolution=True,
+    )
+
+    assert result.context_resolution is None
+
+    assert result.knowledge_enabled is False
+
+    generation_mock.assert_called_once_with(
+        db,
+        context.employee,
+        request.content,
+        history=history,
+        include_knowledge=False,
+        knowledge_limit=5,
+        service=None,
+        intent_detection=detect_intent(
+            request.content
+        ),
+    )
+
+    db.add_all.assert_not_called()
+
+    db.commit.assert_not_called()
+
+
+# --------------------------------------------------
+# INVALID CONTEXT CONFIGURATION
+# --------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "invalid_flag",
+    [None, 0, 1, "true", "false", []],
+)
+def test_prepare_context_rejects_invalid_flag(
+    db,
+    context,
+    request_data,
+    llm_response,
+    monkeypatch,
+    invalid_flag,
+):
+
+    context_mock, history_mock, generation_mock = (
+        mock_preparation_dependencies(
+            monkeypatch,
+            context,
+            llm_response,
+        )
+    )
+
+    with pytest.raises(engine.ConversationEngineError):
+
+        engine.prepare_conversation_generation(
+            db,
+            *context_args(context),
+            request_data,
+            enable_context_resolution=invalid_flag,
+        )
+
+    context_mock.assert_not_called()
+
+    history_mock.assert_not_called()
+
+    generation_mock.assert_not_called()
+
+    db.add_all.assert_not_called()
+
+    db.commit.assert_not_called()
+
+
+# --------------------------------------------------
+# INVALID COLLECTED CONTEXT
+# --------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "invalid_case",
+    [
+        "missing",
+        "duplicate",
+        "wrong_type",
+        "wrong_message",
+        "excess_history",
+        "modified_resolution",
+    ],
+)
+def test_prepare_context_rejects_invalid_collection(
+    db,
+    context,
+    llm_response,
+    monkeypatch,
+    invalid_case,
+):
+
+    request = ConversationGenerationRequest(
+        content="How long is it?",
+    )
+
+    resolution = make_preparation_context()
+
+    if invalid_case == "missing":
+
+        collected = []
+
+    elif invalid_case == "duplicate":
+
+        collected = [
+            resolution,
+            resolution,
+        ]
+
+    elif invalid_case == "wrong_type":
+
+        collected = [
+            resolution.model_dump(),
+        ]
+
+    elif invalid_case == "wrong_message":
+
+        collected = [
+            make_preparation_context(
+                original_message="What is the fee?",
+            ),
+        ]
+
+    elif invalid_case == "excess_history":
+
+        collected = [
+            make_preparation_context(
+                history_messages_used=3,
+            ),
+        ]
+
+    else:
+
+        collected = [
+            resolution.model_copy(
+                update={
+                    "resolved_subject": None,
+                }
+            ),
+        ]
+
+    _, _, generation_mock = (
+        mock_preparation_dependencies(
+            monkeypatch,
+            context,
+            llm_response,
+            make_preparation_history(),
+        )
+    )
+
+    configure_context_collection(
+        generation_mock,
+        llm_response,
+        collected,
+    )
+
+    with pytest.raises(engine.ConversationEngineError):
+
+        engine.prepare_conversation_generation(
+            db,
+            *context_args(context),
+            request,
+            enable_context_resolution=True,
+        )
+
+    generation_mock.assert_called_once()
+
+    db.add_all.assert_not_called()
+
+    db.flush.assert_not_called()
+
+    db.commit.assert_not_called()
+
+
+def test_prepare_context_rejects_provider_clarification(
+    db,
+    context,
+    llm_response,
+    monkeypatch,
+):
+
+    request = ConversationGenerationRequest(
+        content="How long is it?",
+    )
+
+    resolution = make_preparation_clarification()
+
+    _, _, generation_mock = (
+        mock_preparation_dependencies(
+            monkeypatch,
+            context,
+            llm_response,
+            make_preparation_history(),
+        )
+    )
+
+    configure_context_collection(
+        generation_mock,
+        llm_response,
+        [resolution],
+    )
+
+    with pytest.raises(engine.ConversationEngineError):
+
+        engine.prepare_conversation_generation(
+            db,
+            *context_args(context),
+            request,
+            enable_context_resolution=True,
+        )
+
+    generation_mock.assert_called_once()
+
+    db.add_all.assert_not_called()
+
+    db.commit.assert_not_called()
+
+
+def test_prepare_context_rejects_attempted_clarification(
+    db,
+    context,
+    monkeypatch,
+):
+
+    from app.schemas.llm import (
+        LLMAttemptedGeneration,
+    )
+
+    request = ConversationGenerationRequest(
+        content="How long is it?",
+    )
+
+    resolution = make_preparation_clarification()
+
+    response = LLMResponse(
+        content="Please clarify the course.",
+        provider=SAFETY_PROVIDER,
+        model=SAFETY_MODEL,
+        finish_reason="stop",
+        usage=None,
+        attempted_generation=LLMAttemptedGeneration(
+            provider="mock",
+            model="test-model",
+            finish_reason="length",
+        ),
+    )
+
+    _, _, generation_mock = (
+        mock_preparation_dependencies(
+            monkeypatch,
+            context,
+            response,
+            make_preparation_history(),
+        )
+    )
+
+    configure_context_collection(
+        generation_mock,
+        response,
+        [resolution],
+    )
+
+    with pytest.raises(engine.ConversationEngineError):
+
+        engine.prepare_conversation_generation(
+            db,
+            *context_args(context),
+            request,
+            enable_context_resolution=True,
+        )
+
+    generation_mock.assert_called_once()
+
+    db.add_all.assert_not_called()
+
+    db.commit.assert_not_called()
+
+
+def test_prepare_context_provider_failure(
+    db,
+    context,
+    request_data,
+    llm_response,
+    monkeypatch,
+):
+
+    _, _, generation_mock = (
+        mock_preparation_dependencies(
+            monkeypatch,
+            context,
+            llm_response,
+            make_preparation_history(),
+        )
+    )
+
+    generation_mock.side_effect = LLMTimeoutError(
+        "Provider request timed out"
+    )
+
+    with pytest.raises(LLMTimeoutError):
+
+        engine.prepare_conversation_generation(
+            db,
+            *context_args(context),
+            request_data,
+            enable_context_resolution=True,
+        )
+
+    generation_mock.assert_called_once()
+
+    db.add_all.assert_not_called()
+
+    db.flush.assert_not_called()
+
+    db.commit.assert_not_called()
+
+# --------------------------------------------------
+# CONTEXT-AWARE PERSISTENCE AND TRANSACTION INTEGRITY
+# --------------------------------------------------
+
+from app.schemas.context_metadata import (
+    ConversationContextMetadata,
+)
+
+from app.schemas.llm import (
+    LLMAttemptedGeneration,
+)
+
+
+def make_context_prepared(
+    prepared,
+    **overrides,
+):
+
+    resolution = make_preparation_context()
+
+    response = LLMResponse(
+        content="The Python course lasts three months.",
+        provider="mock",
+        model="test-model",
+        finish_reason="stop",
+        usage=LLMUsage(
+            input_tokens=100,
+            output_tokens=15,
+        ),
+    )
+
+    values = {
+        "user_content": resolution.original_message,
+        "context_resolution": resolution,
+        "response": response,
+        "intent_detection": detect_intent(
+            resolution.original_message
+        ),
+    }
+
+    values.update(overrides)
+
+    return replace(
+        prepared,
+        **values,
+    )
+
+
+# --------------------------------------------------
+# SUCCESSFUL CONTEXT PERSISTENCE
+# --------------------------------------------------
+
+
+def test_persist_context_follow_up(
+    db,
+    context,
+    prepared,
+    monkeypatch,
+):
+
+    context_mock = mock_persistence_context(
+        monkeypatch,
+        context,
+    )
+
+    prepared = make_context_prepared(
+        prepared
+    )
+
+    expected_context = (
+        ConversationContextMetadata.from_resolution(
+            prepared.context_resolution
+        )
+    )
+
+    result = engine.persist_conversation_generation(
+        db,
+        prepared,
+    )
+
+    assert result.generation.context_resolution == (
+        expected_context
+    )
+
+    user, assistant = (
+        db.add_all.call_args.args[0]
+    )
+
+    assert user.content == "How long is it?"
+
+    assert assistant.content == (
+        prepared.response.content
+    )
+
+    assert result.user_message.content == (
+        prepared.user_content
+    )
+
+    assert result.intent_detection == detect_intent(
+        prepared.user_content
+    )
+
+    assert user.metadata_["intent_detection"] == (
+        result.intent_detection.model_dump(
+            mode="json"
+        )
+    )
+
+    assert assistant.metadata_[
+        "context_resolution"
+    ] == expected_context.model_dump(
+        mode="json"
+    )
+
+    assert assistant.metadata_ == {
+        "generated_by_ai": True,
+        **result.generation.model_dump(
+            mode="json"
+        ),
+    }
+
+    assert result.assistant_message.metadata == (
+        assistant.metadata_
+    )
+
+    assert "context_resolution" not in user.metadata_
+
+    assert result.lead_qualification is not None
+
+    assert result.ai_action is not None
+
+    assert user.metadata_["ai_action"] == (
+        expected_action_metadata(
+            result.ai_action
+        )
+    )
+
+    assert user.created_at < assistant.created_at
+
+    assert context.conversation.updated_at == (
+        assistant.created_at
+    )
+
+    assert context.conversation.summary is None
+
+    assert (
+        context.conversation.summary_updated_at
+        is None
+    )
+
+    context_mock.assert_called_once_with(
+        db,
+        *context_args(context),
+        lock_for_update=True,
+    )
+
+    db.add_all.assert_called_once()
+
+    assert db.flush.call_count == 2
+
+    db.commit.assert_called_once()
+
+    db.rollback.assert_not_called()
+
+
+def test_persist_context_topic_switch(
+    db,
+    context,
+    prepared,
+    monkeypatch,
+):
+
+    mock_persistence_context(
+        monkeypatch,
+        context,
+    )
+
+    resolution = make_preparation_context(
+        original_message="What about Java?",
+        retrieval_query="Java course duration",
+        resolution_type="topic_switch",
+        resolved_subject="Java",
+        previous_subject="Python",
+        subject_source="current_message",
+    )
+
+    response = LLMResponse(
+        content="The Java course lasts four months.",
+        provider="mock",
+        model="test-model",
+        finish_reason="stop",
+    )
+
+    prepared = make_context_prepared(
+        prepared,
+        user_content=resolution.original_message,
+        context_resolution=resolution,
+        response=response,
+        intent_detection=detect_intent(
+            resolution.original_message
+        ),
+    )
+
+    result = engine.persist_conversation_generation(
+        db,
+        prepared,
+    )
+
+    metadata = result.generation.context_resolution
+
+    assert metadata.resolution_type == "topic_switch"
+
+    assert metadata.resolved_subject == "Java"
+
+    assert metadata.previous_subject == "Python"
+
+    assert metadata.requested_attribute == "duration"
+
+    assert result.user_message.content == (
+        "What about Java?"
+    )
+
+    assert result.intent_detection == detect_intent(
+        "What about Java?"
+    )
+
+    assert result.assistant_message.metadata[
+        "context_resolution"
+    ] == metadata.model_dump(
+        mode="json"
+    )
+
+    db.commit.assert_called_once()
+
+    db.rollback.assert_not_called()
+
+
+def test_persist_context_standalone(
+    db,
+    context,
+    prepared,
+    monkeypatch,
+):
+
+    mock_persistence_context(
+        monkeypatch,
+        context,
+    )
+
+    resolution = ConversationContextResolution(
+        original_message=prepared.user_content,
+        retrieval_query=prepared.user_content,
+        resolution_type="standalone",
+        resolved_subject="Python",
+        requested_attribute="fee",
+        subject_source="current_message",
+        history_messages_used=0,
+    )
+
+    prepared = replace(
+        prepared,
+        context_resolution=resolution,
+        history_messages_used=0,
+    )
+
+    result = engine.persist_conversation_generation(
+        db,
+        prepared,
+    )
+
+    metadata = result.generation.context_resolution
+
+    assert metadata.resolution_type == "standalone"
+
+    assert metadata.resolved_subject == "Python"
+
+    assert metadata.history_messages_used == 0
+
+    assert metadata.previous_subject is None
+
+    assert result.generation.history_messages_used == 0
+
+    db.commit.assert_called_once()
+
+    db.rollback.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "resolution_type",
+    ["ambiguous", "unresolved"],
+)
+def test_persist_context_clarification(
+    db,
+    context,
+    prepared,
+    monkeypatch,
+    resolution_type,
+):
+
+    mock_persistence_context(
+        monkeypatch,
+        context,
+    )
+
+    resolution = ConversationContextResolution(
+        original_message="How long is it?",
+        resolution_type=resolution_type,
+        requested_attribute="duration",
+        history_messages_used=2,
+        requires_clarification=True,
+    )
+
+    response = make_preparation_safety_response()
+
+    prepared = make_context_prepared(
+        prepared,
+        context_resolution=resolution,
+        response=response,
+    )
+
+    result = engine.persist_conversation_generation(
+        db,
+        prepared,
+    )
+
+    metadata = result.assistant_message.metadata
+
+    assert metadata["generated_by_ai"] is False
+
+    assert metadata["provider"] == SAFETY_PROVIDER
+
+    assert metadata["usage"] is None
+
+    assert metadata["attempted_generation"] is None
+
+    assert metadata["context_resolution"][
+        "requires_clarification"
+    ] is True
+
+    assert metadata["context_resolution"][
+        "resolution_type"
+    ] == resolution_type
+
+    assert metadata["context_resolution"][
+        "resolved_subject"
+    ] is None
+
+    assert result.generation.context_resolution == (
+        ConversationContextMetadata.from_resolution(
+            resolution
+        )
+    )
+
+    assert result.user_message.content == (
+        resolution.original_message
+    )
+
+    assert result.assistant_message.content == (
+        response.content
+    )
+
+    db.commit.assert_called_once()
+
+    db.rollback.assert_not_called()
+
+
+def test_persist_context_post_generation_safety(
+    db,
+    context,
+    prepared,
+    monkeypatch,
+):
+
+    mock_persistence_context(
+        monkeypatch,
+        context,
+    )
+
+    attempted = LLMAttemptedGeneration(
+        provider="mock",
+        model="test-model",
+        finish_reason="length",
+        usage=LLMUsage(
+            input_tokens=100,
+            output_tokens=150,
+        ),
+    )
+
+    response = LLMResponse(
+        content="Please contact the institute staff.",
+        provider=SAFETY_PROVIDER,
+        model=SAFETY_MODEL,
+        finish_reason="stop",
+        usage=None,
+        attempted_generation=attempted,
+    )
+
+    prepared = make_context_prepared(
+        prepared,
+        response=response,
+    )
+
+    result = engine.persist_conversation_generation(
+        db,
+        prepared,
+    )
+
+    metadata = result.assistant_message.metadata
+
+    assert metadata["generated_by_ai"] is False
+
+    assert metadata["usage"] is None
+
+    assert metadata["attempted_generation"] == (
+        attempted.model_dump(mode="json")
+    )
+
+    assert result.generation.attempted_generation == (
+        attempted
+    )
+
+    assert metadata["context_resolution"][
+        "resolved_subject"
+    ] == "Python"
+
+    assert metadata["context_resolution"][
+        "requires_clarification"
+    ] is False
+
+    db.commit.assert_called_once()
+
+    db.rollback.assert_not_called()
+
+
+# --------------------------------------------------
+# BACKWARD COMPATIBILITY
+# --------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "knowledge_enabled",
+    [True, False],
+)
+def test_persist_context_disabled_legacy_metadata(
+    db,
+    context,
+    prepared,
+    monkeypatch,
+    knowledge_enabled,
+):
+
+    mock_persistence_context(
+        monkeypatch,
+        context,
+    )
+
+    prepared = replace(
+        prepared,
+        context_resolution=None,
+        knowledge_enabled=knowledge_enabled,
+    )
+
+    result = engine.persist_conversation_generation(
+        db,
+        prepared,
+    )
+
+    expected_generation = {
+        "provider": prepared.response.provider,
+        "model": prepared.response.model,
+        "finish_reason": prepared.response.finish_reason,
+        "usage": prepared.response.usage.model_dump(
+            mode="json"
+        ),
+        "attempted_generation": None,
+        "history_messages_used": (
+            prepared.history_messages_used
+        ),
+        "knowledge_enabled": knowledge_enabled,
+    }
+
+    assert result.generation.context_resolution is None
+
+    assert result.generation.model_dump(
+        mode="json"
+    ) == expected_generation
+
+    assert result.assistant_message.metadata == {
+        "generated_by_ai": True,
+        **expected_generation,
+    }
+
+    user, assistant = (
+        db.add_all.call_args.args[0]
+    )
+
+    assert "context_resolution" not in user.metadata_
+
+    assert "context_resolution" not in assistant.metadata_
+
+    assert assistant.metadata_ == (
+        result.assistant_message.metadata
+    )
+
+    db.commit.assert_called_once()
+
+    db.rollback.assert_not_called()
+
+
+def test_persist_context_metadata_is_compact(
+    db,
+    context,
+    prepared,
+    monkeypatch,
+):
+
+    mock_persistence_context(
+        monkeypatch,
+        context,
+    )
+
+    prepared = make_context_prepared(
+        prepared
+    )
+
+    result = engine.persist_conversation_generation(
+        db,
+        prepared,
+    )
+
+    metadata = result.assistant_message.metadata[
+        "context_resolution"
+    ]
+
+    assert set(metadata) == {
+        "version",
+        "resolution_type",
+        "resolved_subject",
+        "previous_subject",
+        "requested_attribute",
+        "subject_source",
+        "history_messages_used",
+        "requires_clarification",
+    }
+
+    assert "original_message" not in metadata
+
+    assert "retrieval_query" not in metadata
+
+    assert "history" not in metadata
+
+    assert "knowledge_results" not in metadata
+
+    assert "system_prompt" not in metadata
+
+    db.commit.assert_called_once()
+
+
+# --------------------------------------------------
+# INVALID PREPARED CONTEXT AND ROLLBACK
+# --------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "invalid_case",
+    [
+        "wrong_type",
+        "wrong_message",
+        "knowledge_disabled",
+        "excess_history",
+        "negative_history",
+        "boolean_history",
+        "string_history",
+        "modified_resolution",
+    ],
+)
+def test_persist_context_rejects_invalid_metadata(
+    db,
+    context,
+    prepared,
+    monkeypatch,
+    invalid_case,
+):
+
+    context_mock = mock_persistence_context(
+        monkeypatch,
+        context,
+    )
+
+    prepared = make_context_prepared(
+        prepared
+    )
+
+    resolution = prepared.context_resolution
+
+    if invalid_case == "wrong_type":
+
+        prepared = replace(
+            prepared,
+            context_resolution=resolution.model_dump(),
+        )
+
+    elif invalid_case == "wrong_message":
+
+        prepared = replace(
+            prepared,
+            context_resolution=make_preparation_context(
+                original_message="What is the fee?",
+            ),
+        )
+
+    elif invalid_case == "knowledge_disabled":
+
+        prepared = replace(
+            prepared,
+            knowledge_enabled=False,
+        )
+
+    elif invalid_case == "excess_history":
+
+        prepared = replace(
+            prepared,
+            history_messages_used=1,
+        )
+
+    elif invalid_case == "negative_history":
+
+        prepared = replace(
+            prepared,
+            history_messages_used=-1,
+        )
+
+    elif invalid_case == "boolean_history":
+
+        prepared = replace(
+            prepared,
+            history_messages_used=True,
+        )
+
+    elif invalid_case == "string_history":
+
+        prepared = replace(
+            prepared,
+            history_messages_used="4",
+        )
+
+    else:
+
+        prepared = replace(
+            prepared,
+            context_resolution=resolution.model_copy(
+                update={
+                    "resolved_subject": None,
+                }
+            ),
+        )
+
+    with pytest.raises(
+        engine.ConversationValidationError
+    ):
+
+        engine.persist_conversation_generation(
+            db,
+            prepared,
+        )
+
+    context_mock.assert_not_called()
+
+    db.add_all.assert_not_called()
+
+    db.flush.assert_not_called()
+
+    db.commit.assert_not_called()
+
+    db.rollback.assert_called_once()
+
+    assert context.conversation.updated_at == (
+        context.now
+    )
+
+    assert context.conversation.summary == (
+        "Previous summary"
+    )
+
+
+def test_persist_context_rejects_provider_clarification(
+    db,
+    context,
+    prepared,
+    monkeypatch,
+):
+
+    context_mock = mock_persistence_context(
+        monkeypatch,
+        context,
+    )
+
+    prepared = make_context_prepared(
+        prepared,
+        context_resolution=(
+            make_preparation_clarification()
+        ),
+    )
+
+    with pytest.raises(
+        engine.ConversationValidationError
+    ):
+
+        engine.persist_conversation_generation(
+            db,
+            prepared,
+        )
+
+    context_mock.assert_not_called()
+
+    db.add_all.assert_not_called()
+
+    db.flush.assert_not_called()
+
+    db.commit.assert_not_called()
+
+    db.rollback.assert_called_once()
+
+
+def test_persist_context_rejects_attempted_clarification(
+    db,
+    context,
+    prepared,
+    monkeypatch,
+):
+
+    context_mock = mock_persistence_context(
+        monkeypatch,
+        context,
+    )
+
+    response = LLMResponse(
+        content="Please clarify the course.",
+        provider=SAFETY_PROVIDER,
+        model=SAFETY_MODEL,
+        finish_reason="stop",
+        usage=None,
+        attempted_generation=LLMAttemptedGeneration(
+            provider="mock",
+            model="test-model",
+            finish_reason="length",
+        ),
+    )
+
+    prepared = make_context_prepared(
+        prepared,
+        context_resolution=(
+            make_preparation_clarification()
+        ),
+        response=response,
+    )
+
+    with pytest.raises(
+        engine.ConversationValidationError
+    ):
+
+        engine.persist_conversation_generation(
+            db,
+            prepared,
+        )
+
+    context_mock.assert_not_called()
+
+    db.add_all.assert_not_called()
+
+    db.flush.assert_not_called()
+
+    db.commit.assert_not_called()
+
+    db.rollback.assert_called_once()
+
+
+# --------------------------------------------------
+# DATABASE FAILURE AND TRANSACTION ROLLBACK
+# --------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "failure_stage",
+    [
+        "first_flush",
+        "second_flush",
+        "commit",
+    ],
+)
+def test_persist_context_database_failure_rollback(
+    db,
+    context,
+    prepared,
+    monkeypatch,
+    failure_stage,
+):
+
+    mock_persistence_context(
+        monkeypatch,
+        context,
+    )
+
+    prepared = make_context_prepared(
+        prepared
+    )
+
+    if failure_stage == "first_flush":
+
+        db.flush.side_effect = RuntimeError(
+            "Simulated first flush failure"
+        )
+
+    elif failure_stage == "second_flush":
+
+        db.flush.side_effect = [
+            None,
+            RuntimeError(
+                "Simulated second flush failure"
+            ),
+        ]
+
+    else:
+
+        db.commit.side_effect = RuntimeError(
+            "Simulated commit failure"
+        )
+
+    with pytest.raises(
+        engine.ConversationPersistenceError
+    ):
+
+        engine.persist_conversation_generation(
+            db,
+            prepared,
+        )
+
+    db.rollback.assert_called_once()
+
+    if failure_stage == "first_flush":
+
+        db.flush.assert_called_once()
+
+        db.commit.assert_not_called()
+
+    elif failure_stage == "second_flush":
+
+        assert db.flush.call_count == 2
+
+        db.commit.assert_not_called()
+
+    else:
+
+        assert db.flush.call_count == 2
+
+        db.commit.assert_called_once()
+
+# --------------------------------------------------
+# CONTEXT-AWARE GENERATION ORCHESTRATION
+# --------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "mode",
+    [
+        "default",
+        "explicit_disabled",
+        "enabled",
+    ],
+)
+def test_generate_context_opt_in_forwarding(
+    db,
+    context,
+    prepared,
+    request_data,
+    monkeypatch,
+    mode,
+):
+
+    preparation_mock = MagicMock(
+        return_value=prepared
+    )
+
+    expected_result = MagicMock()
+
+    persistence_mock = MagicMock(
+        return_value=expected_result
+    )
+
+    monkeypatch.setattr(
+        engine,
+        "prepare_conversation_generation",
+        preparation_mock,
+    )
+
+    monkeypatch.setattr(
+        engine,
+        "persist_conversation_generation",
+        persistence_mock,
+    )
+
+    options = {}
+
+    if mode == "explicit_disabled":
+
+        options["enable_context_resolution"] = False
+
+    elif mode == "enabled":
+
+        options["enable_context_resolution"] = True
+
+    service = MagicMock()
+
+    result = engine.generate_conversation_response(
+        db,
+        *context_args(context),
+        request_data,
+        service=service,
+        **options,
+    )
+
+    expected_options = {
+        "service": service,
+    }
+
+    if mode == "enabled":
+
+        expected_options[
+            "enable_context_resolution"
+        ] = True
+
+    preparation_mock.assert_called_once_with(
+        db,
+        *context_args(context),
+        request_data,
+        **expected_options,
+    )
+
+    persistence_mock.assert_called_once_with(
+        db,
+        prepared,
+    )
+
+    assert result is expected_result
+
+    db.rollback.assert_called_once()
+
+    db.commit.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "invalid_flag",
+    [
+        None,
+        0,
+        1,
+        "true",
+        "false",
+        [],
+    ],
+)
+def test_generate_context_rejects_invalid_flag(
+    db,
+    context,
+    request_data,
+    monkeypatch,
+    invalid_flag,
+):
+
+    preparation_mock = MagicMock()
+
+    persistence_mock = MagicMock()
+
+    monkeypatch.setattr(
+        engine,
+        "prepare_conversation_generation",
+        preparation_mock,
+    )
+
+    monkeypatch.setattr(
+        engine,
+        "persist_conversation_generation",
+        persistence_mock,
+    )
+
+    with pytest.raises(
+        engine.ConversationValidationError
+    ):
+
+        engine.generate_conversation_response(
+            db,
+            *context_args(context),
+            request_data,
+            enable_context_resolution=invalid_flag,
+        )
+
+    preparation_mock.assert_not_called()
+
+    persistence_mock.assert_not_called()
+
+    db.add_all.assert_not_called()
+
+    db.flush.assert_not_called()
+
+    db.commit.assert_not_called()
+
+    db.rollback.assert_called_once()
+
+
+# --------------------------------------------------
+# COMPLETE ENGINE WORKFLOW
+# --------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "mode",
+    [
+        "enabled",
+        "disabled",
+        "knowledge_disabled",
+        "clarification",
+    ],
+)
+def test_generate_context_complete_workflow(
+    db,
+    context,
+    monkeypatch,
+    mode,
+):
+
+    request = ConversationGenerationRequest(
+        content="How long is it?",
+        include_knowledge=(
+            mode != "knowledge_disabled"
+        ),
+    )
+
+    history = make_preparation_history()
+
+    if mode == "clarification":
+
+        resolution = (
+            make_preparation_clarification()
+        )
+
+        response = (
+            make_preparation_safety_response()
+        )
+
+    else:
+
+        resolution = make_preparation_context()
+
+        response = LLMResponse(
+            content=(
+                "Please contact the institute "
+                "for course duration details."
+            ),
+            provider="mock",
+            model="test-model",
+            finish_reason="stop",
+            usage=LLMUsage(
+                input_tokens=100,
+                output_tokens=15,
+            ),
+        )
+
+    context_enabled = mode != "disabled"
+
+    expected_context = mode in {
+        "enabled",
+        "clarification",
+    }
+
+    context_mock = mock_persistence_context(
+        monkeypatch,
+        context,
+    )
+
+    history_mock = MagicMock(
+        return_value=history
+    )
+
+    generation_mock = MagicMock(
+        return_value=response
+    )
+
+    monkeypatch.setattr(
+        engine,
+        "retrieve_conversation_history",
+        history_mock,
+    )
+
+    monkeypatch.setattr(
+        engine,
+        "generate_employee_response",
+        generation_mock,
+    )
+
+    if expected_context:
+
+        configure_context_collection(
+            generation_mock,
+            response,
+            [resolution],
+        )
+
+    # Track the order of important operations.
+
+    events = []
+
+    def load_context(
+        *args,
+        **kwargs,
+    ):
+
+        if kwargs["lock_for_update"]:
+
+            events.append("write_lock")
+
+        else:
+
+            events.append("read_context")
+
+        return (
+            context.conversation,
+            context.employee,
+        )
+
+    context_mock.side_effect = load_context
+
+    db.rollback.side_effect = (
+        lambda: events.append("rollback")
+    )
+
+    db.add_all.side_effect = (
+        lambda *args: events.append("add_messages")
+    )
+
+    db.flush.side_effect = (
+        lambda: events.append("flush")
+    )
+
+    db.commit.side_effect = (
+        lambda: events.append("commit")
+    )
+
+    result = engine.generate_conversation_response(
+        db,
+        *context_args(context),
+        request,
+        enable_context_resolution=context_enabled,
+    )
+
+    assert isinstance(
+        result,
+        ConversationGenerationResponse,
+    )
+
+    assert result.user_message.content == (
+        request.content
+    )
+
+    assert result.assistant_message.content == (
+        response.content
+    )
+
+    assert result.intent_detection == detect_intent(
+        request.content
+    )
+
+    assert result.generation.knowledge_enabled == (
+        request.include_knowledge
+    )
+
+    assert result.generation.history_messages_used == 2
+
+    assert context_mock.call_count == 2
+
+    assert (
+        context_mock.call_args_list[0].kwargs[
+            "lock_for_update"
+        ]
+        is False
+    )
+
+    assert (
+        context_mock.call_args_list[1].kwargs[
+            "lock_for_update"
+        ]
+        is True
+    )
+
+    generation_mock.assert_called_once()
+
+    generation_kwargs = (
+        generation_mock.call_args.kwargs
+    )
+
+    metadata = result.assistant_message.metadata
+
+    if expected_context:
+
+        expected_metadata = (
+            ConversationContextMetadata.from_resolution(
+                resolution
+            )
+        )
+
+        assert result.generation.context_resolution == (
+            expected_metadata
+        )
+
+        assert metadata["context_resolution"] == (
+            expected_metadata.model_dump(
+                mode="json"
+            )
+        )
+
+        assert (
+            generation_kwargs[
+                "enable_context_resolution"
+            ]
+            is True
+        )
+
+    else:
+
+        assert (
+            result.generation.context_resolution
+            is None
+        )
+
+        assert "context_resolution" not in metadata
+
+        assert (
+            "enable_context_resolution"
+            not in generation_kwargs
+        )
+
+        assert (
+            "resolved_contexts"
+            not in generation_kwargs
+        )
+
+    if mode == "clarification":
+
+        assert metadata["generated_by_ai"] is False
+
+        assert metadata["provider"] == SAFETY_PROVIDER
+
+        assert metadata["usage"] is None
+
+        assert metadata["attempted_generation"] is None
+
+    else:
+
+        assert metadata["generated_by_ai"] is True
+
+    user, assistant = (
+        db.add_all.call_args.args[0]
+    )
+
+    assert user.content == request.content
+
+    assert assistant.metadata_ == metadata
+
+    assert "context_resolution" not in user.metadata_
+
+    assert result.lead_qualification is not None
+
+    assert result.ai_action is not None
+
+    assert events == [
+        "read_context",
+        "rollback",
+        "write_lock",
+        "add_messages",
+        "flush",
+        "flush",
+        "commit",
+    ]
+
+    db.rollback.assert_called_once()
+
+    db.commit.assert_called_once()
+
+    db.add_all.assert_called_once()
+
+    assert db.flush.call_count == 2
+
+
+# --------------------------------------------------
+# PREPARATION FAILURE HANDLING
+# --------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "failure_type",
+    [
+        "provider",
+        "validation",
+        "unexpected",
+    ],
+)
+def test_generate_context_preparation_failure(
+    db,
+    context,
+    request_data,
+    monkeypatch,
+    failure_type,
+):
+
+    if failure_type == "provider":
+
+        error = LLMTimeoutError(
+            "Provider request timed out"
+        )
+
+        expected_error = LLMTimeoutError
+
+    elif failure_type == "validation":
+
+        error = engine.ConversationValidationError(
+            "Invalid prepared context"
+        )
+
+        expected_error = (
+            engine.ConversationValidationError
+        )
+
+    else:
+
+        error = RuntimeError(
+            "Unexpected preparation failure"
+        )
+
+        expected_error = (
+            engine.ConversationEngineError
+        )
+
+    preparation_mock = MagicMock(
+        side_effect=error
+    )
+
+    persistence_mock = MagicMock()
+
+    monkeypatch.setattr(
+        engine,
+        "prepare_conversation_generation",
+        preparation_mock,
+    )
+
+    monkeypatch.setattr(
+        engine,
+        "persist_conversation_generation",
+        persistence_mock,
+    )
+
+    with pytest.raises(expected_error):
+
+        engine.generate_conversation_response(
+            db,
+            *context_args(context),
+            request_data,
+            enable_context_resolution=True,
+        )
+
+    preparation_mock.assert_called_once()
+
+    persistence_mock.assert_not_called()
+
+    db.rollback.assert_called_once()
+
+    db.add_all.assert_not_called()
+
+    db.flush.assert_not_called()
+
+    db.commit.assert_not_called()
+
+
+# --------------------------------------------------
+# PERSISTENCE FAILURE HANDLING
+# --------------------------------------------------
+
+
+def test_generate_context_persistence_failure(
+    db,
+    context,
+    prepared,
+    monkeypatch,
+):
+
+    prepared = make_context_prepared(
+        prepared
+    )
+
+    request = ConversationGenerationRequest(
+        content=prepared.user_content,
+    )
+
+    preparation_mock = MagicMock(
+        return_value=prepared
+    )
+
+    monkeypatch.setattr(
+        engine,
+        "prepare_conversation_generation",
+        preparation_mock,
+    )
+
+    mock_persistence_context(
+        monkeypatch,
+        context,
+    )
+
+    db.flush.side_effect = RuntimeError(
+        "Simulated persistence failure"
+    )
+
+    with pytest.raises(
+        engine.ConversationPersistenceError
+    ):
+
+        engine.generate_conversation_response(
+            db,
+            *context_args(context),
+            request,
+            enable_context_resolution=True,
+        )
+
+    preparation_mock.assert_called_once()
+
+    db.add_all.assert_called_once()
+
+    db.flush.assert_called_once()
+
+    db.commit.assert_not_called()
+
+    # One rollback ends the preparation transaction.
+    # One rollback handles the persistence failure.
+    # No additional orchestration rollback is expected.
+
+    assert db.rollback.call_count == 2
+
+
+def test_generate_context_missing_collection_rollback(
+    db,
+    context,
+    request_data,
+    llm_response,
+    monkeypatch,
+):
+
+    _, _, generation_mock = (
+        mock_preparation_dependencies(
+            monkeypatch,
+            context,
+            llm_response,
+            make_preparation_history(),
+        )
+    )
+
+    configure_context_collection(
+        generation_mock,
+        llm_response,
+        [],
+    )
+
+    persistence_mock = MagicMock()
+
+    monkeypatch.setattr(
+        engine,
+        "persist_conversation_generation",
+        persistence_mock,
+    )
+
+    with pytest.raises(
+        engine.ConversationEngineError
+    ):
+
+        engine.generate_conversation_response(
+            db,
+            *context_args(context),
+            request_data,
+            enable_context_resolution=True,
+        )
+
+    generation_mock.assert_called_once()
+
+    persistence_mock.assert_not_called()
+
+    db.rollback.assert_called_once()
+
+    db.add_all.assert_not_called()
+
+    db.flush.assert_not_called()
+
+    db.commit.assert_not_called()
