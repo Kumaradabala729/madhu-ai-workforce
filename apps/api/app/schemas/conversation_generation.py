@@ -13,6 +13,7 @@ from app.schemas.llm import LLMUsage
 from app.schemas.intent import IntentDetectionResponse
 from app.schemas.lead_qualification import LeadQualificationResponse
 from app.schemas.ai_action import AIActionResponse
+from app.schemas.llm import LLMAttemptedGeneration
 # --------------------------------------------------
 # GENERATION LIMITS
 # --------------------------------------------------
@@ -132,6 +133,9 @@ class ConversationGenerationMetadata(BaseModel):
     )
 
     usage: Optional[LLMUsage] = None
+    attempted_generation: Optional[
+        LLMAttemptedGeneration
+    ] = None
 
     history_messages_used: int = Field(
         ge=0,

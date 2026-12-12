@@ -1,5 +1,9 @@
 from typing import Optional
-from urllib.parse import urlsplit
+
+from app.core.llm_url_security import (
+    LLMURLSecurityError,
+    validate_llm_base_url,
+)
 
 import httpx
 from pydantic import ValidationError
@@ -31,6 +35,7 @@ class OpenAICompatibleProvider(BaseLLMProvider):
     LLM response schema.
     """
 
+
     def __init__(
         self,
         *,
@@ -41,6 +46,7 @@ class OpenAICompatibleProvider(BaseLLMProvider):
         temperature: float = 0.3,
         max_output_tokens: int = 512,
         transport: Optional[httpx.BaseTransport] = None,
+        allow_local_http: bool = False,
     ) -> None:
 
         if not isinstance(api_key, str) or not api_key.strip():
@@ -53,50 +59,21 @@ class OpenAICompatibleProvider(BaseLLMProvider):
                 "Invalid provider API key"
             )
 
-        if not isinstance(base_url, str) or not base_url.strip():
-            raise LLMConfigurationError(
-                "Provider base URL is required"
-            )
-
         if not isinstance(model, str) or not model.strip():
             raise LLMConfigurationError(
                 "Provider model is required"
             )
 
-        normalized_url = base_url.strip().rstrip("/")
-
         try:
-            parsed_url = urlsplit(normalized_url)
-
-            valid_url = (
-                parsed_url.scheme == "https"
-                and bool(parsed_url.hostname)
-                and parsed_url.username is None
-                and parsed_url.password is None
-                and not parsed_url.query
-                and not parsed_url.fragment
+            normalized_url = validate_llm_base_url(
+                base_url,
+                allow_local_http=allow_local_http,
             )
 
-            # Validate the port when explicitly supplied.
-            parsed_url.port
-
-        except ValueError:
+        except LLMURLSecurityError as exc:
             raise LLMConfigurationError(
-                "Invalid provider base URL"
+                str(exc)
             ) from None
-
-        if not valid_url:
-            raise LLMConfigurationError(
-                "Provider base URL must be a valid HTTPS URL"
-            )
-
-        if any(
-            character.isspace()
-            for character in normalized_url
-        ):
-            raise LLMConfigurationError(
-                "Invalid provider base URL"
-            )
 
         if (
             isinstance(timeout_seconds, bool)
@@ -131,6 +108,7 @@ class OpenAICompatibleProvider(BaseLLMProvider):
         self._temperature = temperature
         self._max_output_tokens = max_output_tokens
         self._transport = transport
+
 
     @property
     def provider_name(self) -> str:

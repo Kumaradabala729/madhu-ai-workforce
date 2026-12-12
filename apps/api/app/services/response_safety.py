@@ -1,0 +1,734 @@
+
+from dataclasses import dataclass
+from typing import Optional, Sequence
+import re
+
+from app.schemas.intent import IntentDetectionResponse
+from app.schemas.llm import LLMMessage, LLMResponse
+
+from app.services.knowledge_retrieval import (
+    KnowledgeRetrievalResult,
+    extract_query_keywords,
+    tokenize_text,
+    normalize_text,
+)
+from app.schemas.llm import LLMAttemptedGeneration
+
+# --------------------------------------------------
+# SAFETY ENGINE CONFIGURATION
+# --------------------------------------------------
+
+
+SAFETY_ENGINE_VERSION = "1.0.0"
+
+SAFETY_PROVIDER = "madhu_safety"
+
+SAFETY_MODEL = "deterministic_guard_v1"
+
+MAX_RESPONSE_WORDS = 80
+
+
+COURSE_GENERIC_KEYWORDS = frozenset({
+    "course",
+    "courses",
+    "program",
+    "programs",
+    "training",
+    "fee",
+    "fees",
+    "cost",
+    "price",
+    "pricing",
+    "duration",
+    "months",
+    "month",
+    "weeks",
+    "week",
+    "institute",
+    "available",
+    "availability",
+    "offer",
+    "offers",
+    "details",
+    "information",
+    "curriculum",
+    "syllabus",
+    "classes",
+    "class",
+    "learn",
+    "learning",
+    "about",
+    "much",
+    "long",
+    "please",
+    "provide",
+    "specific",
+    "your",
+    "me",
+    "get",
+})
+
+
+BUSINESS_FACT_INTENTS = frozenset({
+    "course_enquiry",
+    "fee_enquiry",
+    "admission_enquiry",
+    "schedule_enquiry",
+    "placement_enquiry",
+    "discount_enquiry",
+})
+
+
+EMPLOYMENT_TERMS = frozenset({
+    "job",
+    "jobs",
+    "employment",
+    "placement",
+    "placements",
+})
+
+
+GUARANTEE_TERMS = frozenset({
+    "guarantee",
+    "guaranteed",
+    "guarantees",
+})
+
+
+EXTERNAL_ACTION_PATTERN = re.compile(
+    r"\b(?:book|schedule|reserve|register|enroll|enrol|"
+    r"send|call|confirm|arrange)\b",
+    re.IGNORECASE,
+)
+
+
+EXTERNAL_TARGET_PATTERN = re.compile(
+    r"\b(?:demo|appointment|meeting|callback|"
+    r"admission|registration|booking|email|"
+    r"payment|call)\b",
+    re.IGNORECASE,
+)
+
+
+# --------------------------------------------------
+# LOCALIZED SAFE RESPONSES
+# --------------------------------------------------
+
+
+SAFE_RESPONSES = {
+    "en": {
+        "missing_knowledge": (
+            "I don't have confirmed information about "
+            "that enquiry. Please contact the institute "
+            "staff for accurate details."
+        ),
+        "unsupported_subject": (
+            "I don't have confirmed information about "
+            "that specific course or service. Please "
+            "contact the institute staff for details."
+        ),
+        "unrelated_or_unclear": (
+            "I can help with institute-related enquiries. "
+            "Could you clarify which course or service "
+            "you are interested in?"
+        ),
+        "external_action": (
+            "I cannot complete or confirm that action "
+            "directly. Please contact the institute staff "
+            "to check availability and arrange it."
+        ),
+        "unconfirmed_discount": (
+            "I cannot confirm or promise an unverified "
+            "discount. Please contact the institute staff "
+            "for current offers."
+        ),
+        "employment_guarantee": (
+            "I cannot promise or guarantee employment. "
+            "Please contact the institute staff for "
+            "confirmed placement policy details."
+        ),
+        "response_validation": (
+            "I don't have a sufficiently reliable answer "
+            "to that enquiry. Please contact the institute "
+            "staff for confirmed information."
+        ),
+    },
+    "te": {
+        "missing_knowledge": (
+            "ఈ విషయంపై నాకు ధృవీకరించిన సమాచారం లేదు. "
+            "ఖచ్చితమైన వివరాల కోసం సంస్థ సిబ్బందిని "
+            "సంప్రదించండి."
+        ),
+        "unsupported_subject": (
+            "ఈ కోర్సు లేదా సేవ గురించి నాకు "
+            "ధృవీకరించిన సమాచారం లేదు. దయచేసి "
+            "సంస్థ సిబ్బందిని సంప్రదించండి."
+        ),
+        "unrelated_or_unclear": (
+            "సంస్థకు సంబంధించిన ప్రశ్నలకు నేను "
+            "సహాయం చేయగలను. మీకు ఏ కోర్సు లేదా "
+            "సేవపై ఆసక్తి ఉందో తెలియజేయండి."
+        ),
+        "external_action": (
+            "ఈ చర్యను నేను నేరుగా పూర్తి చేయలేను "
+            "లేదా నిర్ధారించలేను. దయచేసి సంస్థ "
+            "సిబ్బందిని సంప్రదించండి."
+        ),
+        "unconfirmed_discount": (
+            "ధృవీకరించని డిస్కౌంట్‌ను నేను "
+            "హామీ ఇవ్వలేను. ప్రస్తుత ఆఫర్ల కోసం "
+            "సంస్థ సిబ్బందిని సంప్రదించండి."
+        ),
+        "employment_guarantee": (
+            "ఉద్యోగానికి నేను హామీ ఇవ్వలేను. "
+            "ప్లేస్‌మెంట్ విధానం గురించి ఖచ్చితమైన "
+            "వివరాల కోసం సంస్థ సిబ్బందిని సంప్రదించండి."
+        ),
+        "response_validation": (
+            "ఈ ప్రశ్నకు నా వద్ద విశ్వసనీయమైన "
+            "సమాధానం లేదు. దయచేసి సంస్థ "
+            "సిబ్బందిని సంప్రదించండి."
+        ),
+    },
+    "hi": {
+        "missing_knowledge": (
+            "मेरे पास इस विषय की पुष्टि की गई "
+            "जानकारी नहीं है। कृपया संस्थान के "
+            "कर्मचारियों से संपर्क करें।"
+        ),
+        "unsupported_subject": (
+            "मेरे पास इस विशेष कोर्स या सेवा की "
+            "पुष्टि की गई जानकारी नहीं है। कृपया "
+            "संस्थान से संपर्क करें।"
+        ),
+        "unrelated_or_unclear": (
+            "मैं संस्थान से संबंधित प्रश्नों में "
+            "सहायता कर सकता हूँ। कृपया बताएं कि "
+            "आप किस कोर्स या सेवा में रुचि रखते हैं।"
+        ),
+        "external_action": (
+            "मैं इस कार्य को सीधे पूरा या पुष्टि "
+            "नहीं कर सकता। कृपया संस्थान के "
+            "कर्मचारियों से संपर्क करें।"
+        ),
+        "unconfirmed_discount": (
+            "मैं किसी अपुष्ट छूट का वादा नहीं "
+            "कर सकता। वर्तमान ऑफर के लिए "
+            "संस्थान से संपर्क करें।"
+        ),
+        "employment_guarantee": (
+            "मैं रोजगार की गारंटी नहीं दे सकता। "
+            "प्लेसमेंट नीति की पुष्टि के लिए "
+            "संस्थान से संपर्क करें।"
+        ),
+        "response_validation": (
+            "मेरे पास इस प्रश्न का विश्वसनीय "
+            "उत्तर नहीं है। कृपया संस्थान के "
+            "कर्मचारियों से संपर्क करें।"
+        ),
+    },
+}
+
+
+# --------------------------------------------------
+# SAFETY DECISION
+# --------------------------------------------------
+
+
+@dataclass(frozen=True)
+class SafetyDecision:
+    """Represent a deterministic response safety decision."""
+
+    allow_generation: bool
+
+    reason: str
+
+    fallback_content: Optional[str] = None
+
+
+# --------------------------------------------------
+# LANGUAGE RESOLUTION
+# --------------------------------------------------
+
+
+def resolve_safety_language(
+    user_message: str,
+    *,
+    intent_detection: Optional[
+        IntentDetectionResponse
+    ] = None,
+    preferred_language: str = "en",
+) -> str:
+
+    if any(
+        "\u0c00" <= char <= "\u0c7f"
+        for char in user_message
+    ):
+        return "te"
+
+    if any(
+        "\u0900" <= char <= "\u097f"
+        for char in user_message
+    ):
+        return "hi"
+
+    if intent_detection is not None:
+
+        language = intent_detection.language
+
+        if language in SAFE_RESPONSES:
+            return language
+
+    normalized = preferred_language.strip().casefold()
+
+    aliases = {
+        "english": "en",
+        "telugu": "te",
+        "hindi": "hi",
+    }
+
+    normalized = aliases.get(
+        normalized,
+        normalized,
+    )
+
+    if normalized in SAFE_RESPONSES:
+        return normalized
+
+    return "en"
+
+
+# --------------------------------------------------
+# DECISION HELPERS
+# --------------------------------------------------
+
+
+def allow_generation(
+    reason: str = "generation_allowed",
+) -> SafetyDecision:
+
+    return SafetyDecision(
+        allow_generation=True,
+        reason=reason,
+    )
+
+
+def block_generation(
+    reason: str,
+    language: str = "en",
+) -> SafetyDecision:
+
+    responses = SAFE_RESPONSES.get(
+        language,
+        SAFE_RESPONSES["en"],
+    )
+
+    if reason not in responses:
+        raise ValueError("Unsupported safety reason")
+
+    return SafetyDecision(
+        allow_generation=False,
+        reason=reason,
+        fallback_content=responses[reason],
+    )
+
+
+def get_detected_intents(
+    intent_detection: Optional[
+        IntentDetectionResponse
+    ],
+) -> set:
+
+    if intent_detection is None:
+        return set()
+
+    return {
+        intent_detection.primary_intent.intent,
+        *(
+            item.intent
+            for item in intent_detection.secondary_intents
+        ),
+    }
+
+
+# --------------------------------------------------
+# SUBJECT RELEVANCE
+# --------------------------------------------------
+
+
+def extract_subject_keywords(
+    user_message: str,
+) -> set:
+
+    return {
+        keyword
+        for keyword in extract_query_keywords(
+            user_message
+        )
+        if keyword not in COURSE_GENERIC_KEYWORDS
+    }
+
+
+
+def has_course_subject_evidence(
+    user_message: str,
+    knowledge_results: Sequence[
+        KnowledgeRetrievalResult
+    ],
+) -> bool:
+    """
+    Check whether retrieved course or fee references
+    contain the requested subject in their titles.
+
+    Subject matching requires all extracted subject
+    keywords to appear in a single reference title.
+    """
+
+    subject_keywords = extract_subject_keywords(
+        user_message
+    )
+
+    if not subject_keywords:
+        return True
+
+    supported_categories = frozenset({
+        "course",
+        "fees",
+    })
+
+    for result in knowledge_results:
+
+        if result.category not in supported_categories:
+            continue
+
+        title_keywords = set(
+            tokenize_text(
+                normalize_text(result.title)
+            )
+        )
+
+        if subject_keywords.issubset(title_keywords):
+            return True
+
+    return False
+
+
+
+def has_employment_policy_evidence(
+    knowledge_results: Sequence[
+        KnowledgeRetrievalResult
+    ],
+) -> bool:
+
+    for result in knowledge_results:
+
+        if result.category not in (
+            "policy",
+            "faq",
+        ):
+            continue
+
+        tokens = set(
+            tokenize_text(
+                normalize_text(
+                    result.title + " " + result.content
+                )
+            )
+        )
+
+        if (
+            tokens.intersection(EMPLOYMENT_TERMS)
+            and tokens.intersection(GUARANTEE_TERMS)
+        ):
+            return True
+
+    return False
+
+
+# --------------------------------------------------
+# PRE-GENERATION SAFETY EVALUATION
+# --------------------------------------------------
+
+
+def evaluate_response_safety(
+    user_message: str,
+    *,
+    knowledge_results: Sequence[
+        KnowledgeRetrievalResult
+    ] = (),
+    history: Optional[
+        Sequence[LLMMessage]
+    ] = None,
+    intent_detection: Optional[
+        IntentDetectionResponse
+    ] = None,
+    preferred_language: str = "en",
+    include_knowledge: bool = True,
+) -> SafetyDecision:
+
+    if not isinstance(user_message, str):
+        raise ValueError("User message must be a string")
+
+    message = user_message.strip()
+
+    if not message:
+        raise ValueError("User message cannot be empty")
+
+    if type(include_knowledge) is not bool:
+        raise ValueError(
+            "Include knowledge must be a boolean"
+        )
+
+    language = resolve_safety_language(
+        message,
+        intent_detection=intent_detection,
+        preferred_language=preferred_language,
+    )
+
+    intents = get_detected_intents(
+        intent_detection
+    )
+
+    normalized = normalize_text(message)
+
+    tokens = set(tokenize_text(normalized))
+
+    # External execution is not currently supported.
+
+    if (
+        EXTERNAL_ACTION_PATTERN.search(normalized)
+        and EXTERNAL_TARGET_PATTERN.search(normalized)
+    ):
+        return block_generation(
+            "external_action",
+            language,
+        )
+
+    # Do not promise unconfirmed discounts.
+
+    if "discount_enquiry" in intents:
+
+        if (
+            "%" in normalized
+            or "percent" in tokens
+            or tokens.intersection(GUARANTEE_TERMS)
+        ):
+            return block_generation(
+                "unconfirmed_discount",
+                language,
+            )
+
+    # Employment guarantees require relevant policy
+    # evidence. Evidence does not itself authorize a
+    # guarantee.
+
+    employment_guarantee = bool(
+        tokens.intersection(EMPLOYMENT_TERMS)
+        and tokens.intersection(GUARANTEE_TERMS)
+    )
+
+    if employment_guarantee:
+
+        if (
+            not include_knowledge
+            or not has_employment_policy_evidence(
+                knowledge_results
+            )
+        ):
+            return block_generation(
+                "employment_guarantee",
+                language,
+            )
+
+        return allow_generation(
+            "employment_policy_available"
+        )
+
+    # Preserve explicitly disabled knowledge behavior.
+
+    if not include_knowledge:
+
+        return allow_generation(
+            "knowledge_disabled"
+        )
+
+    # Greetings and human-assistance enquiries do not
+    # necessarily require business knowledge.
+
+    if intents.intersection({
+        "greeting",
+        "complaint",
+        "human_escalation",
+    }) and not intents.intersection(
+        BUSINESS_FACT_INTENTS
+    ):
+        return allow_generation(
+            "general_customer_interaction"
+        )
+
+    # Avoid treating an unknown follow-up as unrelated.
+    # History is context, not verified business evidence.
+
+    if not knowledge_results:
+
+        if intents.intersection(
+            BUSINESS_FACT_INTENTS
+        ):
+            return block_generation(
+                "missing_knowledge",
+                language,
+            )
+
+        if not history and (
+            not intents or "unknown" in intents
+        ):
+            return block_generation(
+                "unrelated_or_unclear",
+                language,
+            )
+
+        return block_generation(
+            "missing_knowledge",
+            language,
+        )
+
+    # For standalone course and fee questions,
+    # require specific subject evidence in course titles.
+
+    if (
+        not history
+        and language == "en"
+        and intents.intersection({
+            "course_enquiry",
+            "fee_enquiry",
+        })
+    ):
+        if not has_course_subject_evidence(
+            message,
+            knowledge_results,
+        ):
+            return block_generation(
+                "unsupported_subject",
+                language,
+            )
+
+    return allow_generation()
+
+
+# --------------------------------------------------
+# POST-GENERATION RESPONSE CHECK
+# --------------------------------------------------
+
+
+def evaluate_generated_response(
+    response: LLMResponse,
+    *,
+    user_message: str,
+    intent_detection: Optional[
+        IntentDetectionResponse
+    ] = None,
+    preferred_language: str = "en",
+) -> SafetyDecision:
+
+    if not isinstance(response, LLMResponse):
+        raise ValueError(
+            "A validated LLM response is required"
+        )
+
+    language = resolve_safety_language(
+        user_message,
+        intent_detection=intent_detection,
+        preferred_language=preferred_language,
+    )
+
+    # Do not return truncated or unusually long
+    # customer-facing responses.
+
+    if response.finish_reason == "length":
+
+        return block_generation(
+            "response_validation",
+            language,
+        )
+
+    if len(response.content.split()) > MAX_RESPONSE_WORDS:
+
+        return block_generation(
+            "response_validation",
+            language,
+        )
+
+    return allow_generation(
+        "response_checks_passed"
+    )
+
+
+# --------------------------------------------------
+# DETERMINISTIC FALLBACK RESPONSE
+# --------------------------------------------------
+
+
+
+def build_safety_response(
+    decision: SafetyDecision,
+    *,
+    attempted_response: Optional[LLMResponse] = None,
+) -> LLMResponse:
+    """Build a deterministic response with optional LLM metadata."""
+
+    if not isinstance(decision, SafetyDecision):
+        raise ValueError(
+            "A safety decision is required"
+        )
+
+    if decision.allow_generation:
+        raise ValueError(
+            "Allowed decisions cannot produce a fallback"
+        )
+
+    if not decision.fallback_content:
+        raise ValueError(
+            "Safety fallback content is required"
+        )
+
+    attempted_generation = None
+
+    if attempted_response is not None:
+
+        if not isinstance(
+            attempted_response,
+            LLMResponse,
+        ):
+            raise ValueError(
+                "Invalid attempted LLM response"
+            )
+
+        if attempted_response.provider == SAFETY_PROVIDER:
+            raise ValueError(
+                "A safety fallback is not an LLM attempt"
+            )
+
+        if attempted_response.attempted_generation is not None:
+            raise ValueError(
+                "Nested attempted generation is not supported"
+            )
+
+        attempted_generation = LLMAttemptedGeneration(
+            provider=attempted_response.provider,
+            model=attempted_response.model,
+            finish_reason=attempted_response.finish_reason,
+            usage=(
+                attempted_response.usage.model_copy(deep=True)
+                if attempted_response.usage is not None
+                else None
+            ),
+        )
+
+    return LLMResponse(
+        content=decision.fallback_content,
+        provider=SAFETY_PROVIDER,
+        model=SAFETY_MODEL,
+        finish_reason="stop",
+        usage=None,
+        attempted_generation=attempted_generation,
+    )

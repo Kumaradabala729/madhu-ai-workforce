@@ -3065,3 +3065,207 @@ def test_action_skipped_for_stale_generation(
     db.commit.assert_not_called()
 
     db.rollback.assert_called_once()
+
+def test_persist_deterministic_safety_metadata(
+    db,
+    context,
+    prepared,
+    monkeypatch,
+):
+    from app.schemas.llm import LLMResponse
+    from app.services.response_safety import (
+        SAFETY_MODEL,
+        SAFETY_PROVIDER,
+    )
+
+    mock_persistence_context(
+        monkeypatch,
+        context,
+    )
+
+    safety_response = LLMResponse(
+        content=(
+            "I don't have confirmed information "
+            "about that enquiry."
+        ),
+        provider=SAFETY_PROVIDER,
+        model=SAFETY_MODEL,
+        finish_reason="stop",
+        usage=None,
+    )
+
+    prepared = replace(
+        prepared,
+        response=safety_response,
+    )
+
+    result = engine.persist_conversation_generation(
+        db,
+        prepared,
+    )
+
+    metadata = result.assistant_message.metadata
+
+    assert metadata["generated_by_ai"] is False
+    assert metadata["provider"] == SAFETY_PROVIDER
+    assert metadata["model"] == SAFETY_MODEL
+    assert metadata["usage"] is None
+    assert metadata["finish_reason"] == "stop"
+
+    assert result.generation.provider == SAFETY_PROVIDER
+    assert result.generation.model == SAFETY_MODEL
+    assert result.generation.usage is None
+
+    assert result.assistant_message.content == (
+        safety_response.content
+    )
+
+    messages = db.add_all.call_args.args[0]
+
+    assistant_message = messages[1]
+
+    assert assistant_message.role == "assistant"
+    assert assistant_message.metadata_ == metadata
+
+    assert "intent_detection" not in metadata
+    assert "lead_qualification" not in metadata
+
+    db.commit.assert_called_once()
+
+
+def test_persist_llm_response_without_usage_metadata(
+    db,
+    context,
+    prepared,
+    monkeypatch,
+):
+    from app.schemas.llm import LLMResponse
+
+    mock_persistence_context(
+        monkeypatch,
+        context,
+    )
+
+    llm_response = LLMResponse(
+        content="The institute offers training courses.",
+        provider="mock",
+        model="mock-model",
+        finish_reason="stop",
+        usage=None,
+    )
+
+    prepared = replace(
+        prepared,
+        response=llm_response,
+    )
+
+    result = engine.persist_conversation_generation(
+        db,
+        prepared,
+    )
+
+    metadata = result.assistant_message.metadata
+
+    assert metadata["generated_by_ai"] is True
+    assert metadata["provider"] == "mock"
+    assert metadata["model"] == "mock-model"
+    assert metadata["usage"] is None
+
+    assert result.generation.usage is None
+
+    assert result.assistant_message.content == (
+        llm_response.content
+    )
+
+    messages = db.add_all.call_args.args[0]
+
+    assistant_message = messages[1]
+
+    assert assistant_message.metadata_ == metadata
+
+    db.commit.assert_called_once()
+
+def test_persist_post_generation_attempt_metadata(
+    db,
+    context,
+    prepared,
+    monkeypatch,
+):
+
+    from app.schemas.llm import (
+        LLMResponse,
+        LLMUsage,
+        LLMAttemptedGeneration,
+    )
+
+    from app.services.response_safety import (
+        SAFETY_PROVIDER,
+        SAFETY_MODEL,
+    )
+
+    mock_persistence_context(
+        monkeypatch,
+        context,
+    )
+
+    attempted = LLMAttemptedGeneration(
+        provider="mock",
+        model="mock-model",
+        finish_reason="length",
+        usage=LLMUsage(
+            input_tokens=100,
+            output_tokens=150,
+            total_tokens=250,
+        ),
+    )
+
+    safety_response = LLMResponse(
+        content="Please contact the institute staff.",
+        provider=SAFETY_PROVIDER,
+        model=SAFETY_MODEL,
+        finish_reason="stop",
+        usage=None,
+        attempted_generation=attempted,
+    )
+
+    prepared = replace(
+        prepared,
+        response=safety_response,
+    )
+
+    result = engine.persist_conversation_generation(
+        db,
+        prepared,
+    )
+
+    metadata = result.assistant_message.metadata
+
+    assert metadata["generated_by_ai"] is False
+
+    assert metadata["provider"] == SAFETY_PROVIDER
+    assert metadata["model"] == SAFETY_MODEL
+    assert metadata["usage"] is None
+
+    assert metadata["attempted_generation"] == (
+        attempted.model_dump(mode="json")
+    )
+
+    assert result.generation.attempted_generation == (
+        attempted
+    )
+
+    assert (
+        metadata["attempted_generation"]["usage"]["total_tokens"]
+        == 250
+    )
+
+    assert "content" not in metadata["attempted_generation"]
+
+    messages = db.add_all.call_args.args[0]
+
+    assistant_message = messages[1]
+
+    assert assistant_message.role == "assistant"
+    assert assistant_message.metadata_ == metadata
+
+    db.commit.assert_called_once()

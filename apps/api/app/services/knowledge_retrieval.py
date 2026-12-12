@@ -24,6 +24,37 @@ MAX_CANDIDATE_LIMIT = 500
 
 MAX_QUERY_LENGTH = 2000
 MAX_QUERY_KEYWORDS = 20
+MAX_EXPANDED_KEYWORDS = 12
+EMPLOYMENT_KEYWORDS = frozenset({
+    "job",
+    "jobs",
+    "employment",
+    "placement",
+    "placements",
+})
+
+GUARANTEE_KEYWORDS = frozenset({
+    "guarantee",
+    "guaranteed",
+    "guarantees",
+})
+
+EMPLOYMENT_GUARANTEE_RELEVANCE_BONUS = 15
+
+KNOWLEDGE_KEYWORD_GROUPS = (
+    (
+        "job",
+        "jobs",
+        "employment",
+        "placement",
+        "placements",
+    ),
+    (
+        "guarantee",
+        "guaranteed",
+        "guarantees",
+    ),
+)
 
 DEFAULT_CONTEXT_LENGTH = 12000
 MAX_CONTEXT_LENGTH = 50000
@@ -208,6 +239,51 @@ def extract_query_keywords(query: str) -> List[str]:
     return keywords
 
 
+def expand_query_keywords(
+    query: str,
+) -> List[str]:
+    """
+    Expand query keywords using controlled business
+    terminology groups.
+
+    Preserve original keyword order and append only
+    unique related terms within a bounded limit.
+    """
+
+    original_keywords = extract_query_keywords(query)
+
+    if not original_keywords:
+        return []
+
+    original_set = set(original_keywords)
+
+    expanded_keywords = []
+
+    seen = set(original_keywords)
+
+    for group in KNOWLEDGE_KEYWORD_GROUPS:
+
+        if not original_set.intersection(group):
+            continue
+
+        for keyword in group:
+
+            if keyword in seen:
+                continue
+
+            expanded_keywords.append(keyword)
+
+            seen.add(keyword)
+
+            if len(expanded_keywords) >= (
+                MAX_EXPANDED_KEYWORDS
+            ):
+
+                return expanded_keywords
+
+    return expanded_keywords
+
+
 # --------------------------------------------------
 # INPUT VALIDATION
 # --------------------------------------------------
@@ -306,6 +382,8 @@ def score_knowledge_entry(
     """Calculate deterministic relevance for an active entry."""
     keywords = extract_query_keywords(query)
 
+    expanded_keywords = expand_query_keywords(query)
+
     category_preference = validate_preferred_category(
         preferred_category
     )
@@ -349,8 +427,82 @@ def score_knowledge_entry(
         if matched:
             matched_keywords.append(keyword)
 
+
+    # Expanded terms receive lower relevance weights
+    # than original customer keywords.
+
+    for keyword in expanded_keywords:
+
+        matched = False
+
+        if keyword in title_tokens:
+
+            score += 3
+
+            matched = True
+
+        if keyword in content_tokens:
+
+            score += 1
+
+            matched = True
+
+        if keyword in category_tokens:
+
+            score += 2
+
+            matched = True
+
+        if matched:
+
+            matched_keywords.append(keyword)
+
     if not matched_keywords:
         return None
+
+    # Prioritize entries that directly address employment
+    # guarantees when both concepts appear in the query.
+
+    query_tokens = set(keywords)
+
+    entry_tokens = (
+        title_tokens
+        | content_tokens
+    )
+
+    has_employment_query = bool(
+        query_tokens.intersection(
+            EMPLOYMENT_KEYWORDS
+        )
+    )
+
+    has_guarantee_query = bool(
+        query_tokens.intersection(
+            GUARANTEE_KEYWORDS
+        )
+    )
+
+    has_employment_evidence = bool(
+        entry_tokens.intersection(
+            EMPLOYMENT_KEYWORDS
+        )
+    )
+
+    has_guarantee_evidence = bool(
+        entry_tokens.intersection(
+            GUARANTEE_KEYWORDS
+        )
+    )
+
+    if (
+        has_employment_query
+        and has_guarantee_query
+        and has_employment_evidence
+        and has_guarantee_evidence
+    ):
+        score += EMPLOYMENT_GUARANTEE_RELEVANCE_BONUS
+
+
 
     normalized_query = normalize_text(query)
 
@@ -420,10 +572,19 @@ def retrieve_knowledge(
         preferred_language
     )
 
-    keywords = extract_query_keywords(query)
 
-    if not keywords:
+    original_keywords = extract_query_keywords(query)
+
+    if not original_keywords:
         return []
+
+    expanded_keywords = expand_query_keywords(query)
+
+    keywords = (
+        original_keywords
+        + expanded_keywords
+    )
+
 
     keyword_conditions = []
 

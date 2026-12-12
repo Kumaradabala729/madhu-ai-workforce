@@ -217,6 +217,54 @@ class LLMUsage(BaseModel):
 # --------------------------------------------------
 
 
+class LLMAttemptedGeneration(BaseModel):
+    """Preserve metadata from a rejected LLM response."""
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+
+    provider: str = Field(
+        min_length=1,
+        max_length=MAX_PROVIDER_LENGTH,
+    )
+
+    model: str = Field(
+        min_length=1,
+        max_length=MAX_MODEL_LENGTH,
+    )
+
+    finish_reason: Optional[str] = Field(
+        default=None,
+        min_length=1,
+        max_length=MAX_FINISH_REASON_LENGTH,
+    )
+
+    usage: Optional[LLMUsage] = None
+
+    @field_validator(
+        "provider",
+        "model",
+        "finish_reason",
+    )
+    @classmethod
+    def validate_attempted_generation_text(
+        cls,
+        value: Optional[str],
+    ) -> Optional[str]:
+
+        if value is None:
+            return None
+
+        normalized = value.strip()
+
+        if not normalized:
+            raise ValueError(
+                "Attempted generation metadata cannot be empty"
+            )
+
+        return normalized
+
 class LLMResponse(BaseModel):
     """Represent a standardized language model response."""
 
@@ -246,7 +294,9 @@ class LLMResponse(BaseModel):
     )
 
     usage: Optional[LLMUsage] = None
-
+    attempted_generation: Optional[
+        LLMAttemptedGeneration
+    ] = None
     @field_validator(
         "content",
         "model",

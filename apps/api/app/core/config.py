@@ -4,6 +4,8 @@ from typing import Literal, Optional
 from pydantic import Field, SecretStr, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+from app.core.llm_url_security import validate_llm_base_url
+
 
 BASE_DIR = Path(__file__).resolve().parents[4]
 LOG_DIR = BASE_DIR / "logs"
@@ -60,6 +62,8 @@ class Settings(BaseSettings):
 
     llm_enabled: bool = False
 
+    llm_allow_local_http: bool = False
+
     llm_provider: Literal["openai_compatible"] = (
         "openai_compatible"
     )
@@ -94,7 +98,13 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def validate_llm_configuration(self):
-        """Validate required settings when LLM is enabled."""
+        """
+        Validate required settings when LLM is enabled.
+
+        HTTPS is required by default. Local HTTP is
+        permitted only when explicitly enabled and
+        restricted to literal loopback addresses.
+        """
 
         if not self.llm_enabled:
             return self
@@ -123,14 +133,10 @@ class Settings(BaseSettings):
                 "LLM model is required when LLM is enabled"
             )
 
-        self.llm_base_url = (
-            self.llm_base_url.strip().rstrip("/")
+        self.llm_base_url = validate_llm_base_url(
+            self.llm_base_url,
+            allow_local_http=self.llm_allow_local_http,
         )
-
-        if not self.llm_base_url.startswith("https://"):
-            raise ValueError(
-                "LLM base URL must use HTTPS"
-            )
 
         self.llm_model = self.llm_model.strip()
 

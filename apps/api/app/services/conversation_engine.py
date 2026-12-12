@@ -8,7 +8,7 @@ from uuid import UUID, uuid4
 
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
-
+from app.services.response_safety import SAFETY_PROVIDER
 from app.models.ai_employee import AIEmployee
 from app.models.conversation import Conversation
 from app.models.message import Message
@@ -1019,6 +1019,9 @@ def persist_conversation_generation(
                 model=response.model,
                 finish_reason=response.finish_reason,
                 usage=response.usage,
+                attempted_generation=(
+                    response.attempted_generation
+                ),
                 history_messages_used=(
                     prepared.history_messages_used
                 ),
@@ -1146,7 +1149,9 @@ def persist_conversation_generation(
             role="assistant",
             content=response.content,
             metadata_={
-                "generated_by_ai": True,
+                "generated_by_ai": (
+                    response.provider != SAFETY_PROVIDER
+                ),
                 **generation.model_dump(mode="json"),
             },
             created_at=assistant_created_at,
