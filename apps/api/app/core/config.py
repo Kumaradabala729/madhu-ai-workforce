@@ -93,6 +93,100 @@ class Settings(BaseSettings):
     )
 
     # --------------------------------------------------
+    # VOICE AI CONFIGURATION
+    # --------------------------------------------------
+
+    voice_enabled: bool = False
+
+    voice_stt_enabled: bool = False
+
+    voice_tts_enabled: bool = False
+
+    voice_stt_provider: Literal[
+        "faster_whisper"
+    ] = "faster_whisper"
+
+    voice_stt_model: Literal[
+        "tiny",
+        "base",
+        "small",
+        "medium",
+        "large-v3",
+    ] = "base"
+
+    voice_stt_device: Literal[
+        "cpu",
+        "cuda",
+    ] = "cpu"
+
+    voice_stt_compute_type: Literal[
+        "int8",
+        "float16",
+        "float32",
+    ] = "int8"
+
+    voice_default_language: Literal[
+        "en",
+        "te",
+        "hi",
+    ] = "en"
+
+    voice_max_audio_bytes: int = Field(
+        default=5 * 1024 * 1024,
+        ge=1024,
+        le=25 * 1024 * 1024,
+    )
+
+    voice_max_audio_duration_seconds: int = Field(
+        default=60,
+        ge=1,
+        le=300,
+    )
+
+    voice_sample_rate: Literal[
+        8000,
+        16000,
+        24000,
+        44100,
+        48000,
+    ] = 16000
+
+    voice_stt_timeout_seconds: float = Field(
+        default=60.0,
+        gt=0,
+        le=300,
+    )
+
+    voice_tts_timeout_seconds: float = Field(
+        default=30.0,
+        gt=0,
+        le=300,
+    )
+
+    voice_tts_max_text_length: int = Field(
+        default=2000,
+        ge=1,
+        le=10000,
+    )
+
+    voice_tts_speaking_rate: float = Field(
+        default=1.0,
+        ge=0.5,
+        le=2.0,
+    )
+
+    voice_stt_cpu_threads: int = Field(
+        default=2,
+        ge=1,
+        le=32,
+    )
+
+    voice_max_concurrent_requests: int = Field(
+        default=1,
+        ge=1,
+        le=16,
+    )
+    # --------------------------------------------------
     # LLM CONFIGURATION VALIDATION
     # --------------------------------------------------
 
@@ -142,6 +236,43 @@ class Settings(BaseSettings):
 
         return self
 
+    # --------------------------------------------------
+    # VOICE AI CONFIGURATION VALIDATION
+    # --------------------------------------------------
+
+    @model_validator(mode="after")
+    def validate_voice_configuration(self):
+        """
+        Validate voice feature dependencies and
+        supported speech processing configurations.
+
+        Voice processing remains disabled by default.
+        """
+
+        if not self.voice_enabled:
+
+            if (
+                self.voice_stt_enabled
+                or self.voice_tts_enabled
+            ):
+
+                raise ValueError(
+                    "Voice AI must be enabled before "
+                    "enabling speech-to-text or "
+                    "text-to-speech"
+                )
+
+        if (
+            self.voice_stt_device == "cpu"
+            and self.voice_stt_compute_type == "float16"
+        ):
+
+            raise ValueError(
+                "Float16 speech processing is not "
+                "supported by the CPU configuration"
+            )
+
+        return self
     # --------------------------------------------------
     # ENVIRONMENT CONFIGURATION
     # --------------------------------------------------
