@@ -733,19 +733,42 @@ def test_explicit_configuration_overrides_global(
     "factory_function",
     FACTORIES,
 )
-def test_missing_builder_rejected(
+
+def test_missing_builder_contract(
     factory_function,
 ):
 
-    error = assert_voice_error(
-        VoiceConfigurationError,
-        lambda: factory_function(
-            enabled_configuration(),
-        ),
-    )
+    configuration = enabled_configuration()
 
-    assert error.retryable is False
+    if factory_function is create_stt_provider:
 
+        from app.services.voice_providers.faster_whisper_provider import (
+            FasterWhisperSTTProvider,
+        )
+
+        provider = factory_function(
+            configuration,
+        )
+
+        assert isinstance(
+            provider,
+            FasterWhisperSTTProvider,
+        )
+
+        assert provider.provider_name == "faster_whisper"
+
+        assert provider._model is None
+
+    else:
+
+        error = assert_voice_error(
+            VoiceConfigurationError,
+            lambda: factory_function(
+                configuration,
+            ),
+        )
+
+        assert error.retryable is False
 
 @pytest.mark.parametrize(
     "factory_function",
@@ -1873,3 +1896,431 @@ def test_global_settings_remain_unchanged(
     )
 
     assert settings.model_dump() == original
+
+# --------------------------------------------------
+# DEFAULT FASTER WHISPER FACTORY INTEGRATION
+# --------------------------------------------------
+
+
+def make_default_stt_configuration(**overrides):
+
+    values = settings.model_dump()
+
+    values.update({
+        "voice_enabled": True,
+        "voice_stt_enabled": True,
+        "voice_tts_enabled": False,
+        "voice_stt_provider": "faster_whisper",
+        "voice_stt_model": "base",
+        "voice_stt_device": "cpu",
+        "voice_stt_compute_type": "int8",
+        "voice_stt_cpu_threads": 2,
+        "voice_max_concurrent_requests": 1,
+    })
+
+    values.update(overrides)
+
+    return Settings.model_validate(values)
+
+
+def test_default_stt_factory_returns_concrete_provider():
+
+    from app.services.voice_providers.faster_whisper_provider import (
+        FasterWhisperSTTProvider,
+    )
+
+    provider = create_stt_provider(
+        make_default_stt_configuration(),
+    )
+
+    assert isinstance(
+        provider,
+        FasterWhisperSTTProvider,
+    )
+
+    assert isinstance(
+        provider,
+        BaseSTTProvider,
+    )
+
+    assert provider.provider_name == "faster_whisper"
+
+    assert provider._model is None
+
+
+def test_default_stt_factory_accepts_explicit_none():
+
+    from app.services.voice_providers.faster_whisper_provider import (
+        FasterWhisperSTTProvider,
+    )
+
+    provider = create_stt_provider(
+        make_default_stt_configuration(),
+        builder=None,
+    )
+
+    assert isinstance(
+        provider,
+        FasterWhisperSTTProvider,
+    )
+
+    assert provider._model is None
+
+
+def test_default_stt_factory_uses_global_configuration(
+    monkeypatch,
+):
+
+    from app.services.voice_providers.faster_whisper_provider import (
+        FasterWhisperSTTProvider,
+    )
+
+    monkeypatch.setattr(
+        factory,
+        "settings",
+        make_default_stt_configuration(),
+    )
+
+    provider = create_stt_provider()
+
+    assert isinstance(
+        provider,
+        FasterWhisperSTTProvider,
+    )
+
+    assert provider._model is None
+
+
+def test_default_stt_factory_calls_trusted_builder(
+    monkeypatch,
+):
+
+    from app.services.voice_providers import (
+        faster_whisper_provider,
+    )
+
+    expected = make_provider(
+        create_stt_provider,
+    )
+
+    builder = Mock(
+        return_value=expected,
+    )
+
+    monkeypatch.setattr(
+        faster_whisper_provider,
+        "build_faster_whisper_provider",
+        builder,
+    )
+
+    configuration = make_default_stt_configuration()
+
+    provider = create_stt_provider(
+        configuration,
+    )
+
+    assert provider is expected
+
+    builder.assert_called_once()
+
+    received = builder.call_args.args[0]
+
+    assert isinstance(received, Settings)
+
+    assert received is not configuration
+
+    assert received.model_dump() == configuration.model_dump()
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {
+            "voice_enabled": False,
+            "voice_stt_enabled": False,
+        },
+        {
+            "voice_enabled": True,
+            "voice_stt_enabled": False,
+        },
+    ],
+)
+def test_disabled_stt_never_calls_default_builder(
+    monkeypatch,
+    overrides,
+):
+
+    from app.services.voice_providers import (
+        faster_whisper_provider,
+    )
+
+    builder = Mock()
+
+    monkeypatch.setattr(
+        faster_whisper_provider,
+        "build_faster_whisper_provider",
+        builder,
+    )
+
+    configuration = make_default_stt_configuration(
+        **overrides,
+    )
+
+    with pytest.raises(VoiceDisabledError):
+
+        create_stt_provider(
+            configuration,
+        )
+
+    builder.assert_not_called()
+
+
+def test_custom_builder_takes_precedence(
+    monkeypatch,
+):
+
+    from app.services.voice_providers import (
+        faster_whisper_provider,
+    )
+
+    default_builder = Mock()
+
+    monkeypatch.setattr(
+        faster_whisper_provider,
+        "build_faster_whisper_provider",
+        default_builder,
+    )
+
+    expected = make_provider(
+        create_stt_provider,
+    )
+
+    custom_builder = Mock(
+        return_value=expected,
+    )
+
+    provider = create_stt_provider(
+        make_default_stt_configuration(),
+        builder=custom_builder,
+    )
+
+    assert provider is expected
+
+    custom_builder.assert_called_once()
+
+    default_builder.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "invalid_builder",
+    [
+        False,
+        0,
+        "",
+        [],
+        {},
+        object(),
+    ],
+)
+def test_invalid_builder_does_not_trigger_default(
+    monkeypatch,
+    invalid_builder,
+):
+
+    from app.services.voice_providers import (
+        faster_whisper_provider,
+    )
+
+    default_builder = Mock()
+
+    monkeypatch.setattr(
+        faster_whisper_provider,
+        "build_faster_whisper_provider",
+        default_builder,
+    )
+
+    with pytest.raises(VoiceConfigurationError):
+
+        create_stt_provider(
+            make_default_stt_configuration(),
+            builder=invalid_builder,
+        )
+
+    default_builder.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "model_name",
+    [
+        "tiny",
+        "small",
+        "medium",
+        "large-v3",
+    ],
+)
+def test_default_factory_rejects_unverified_models(
+    model_name,
+):
+
+    configuration = make_default_stt_configuration(
+        voice_stt_model=model_name,
+    )
+
+    with pytest.raises(VoiceConfigurationError):
+
+        create_stt_provider(
+            configuration,
+        )
+
+
+def test_default_factory_rejects_unverified_device():
+
+    configuration = make_default_stt_configuration(
+        voice_stt_device="cuda",
+    )
+
+    with pytest.raises(VoiceConfigurationError):
+
+        create_stt_provider(
+            configuration,
+        )
+
+
+def test_default_factory_rejects_unverified_compute_type():
+
+    configuration = make_default_stt_configuration(
+        voice_stt_compute_type="float32",
+    )
+
+    with pytest.raises(VoiceConfigurationError):
+
+        create_stt_provider(
+            configuration,
+        )
+
+
+@pytest.mark.parametrize(
+    "exception_class,expected_error",
+    [
+        (ImportError, VoiceConfigurationError),
+        (ModuleNotFoundError, VoiceConfigurationError),
+        (RuntimeError, VoiceProviderError),
+        (OSError, VoiceProviderError),
+    ],
+)
+def test_default_builder_failure_is_sanitized(
+    monkeypatch,
+    exception_class,
+    expected_error,
+):
+
+    from app.services.voice_providers import (
+        faster_whisper_provider,
+    )
+
+    builder = Mock(
+        side_effect=exception_class(
+            "PRIVATE_MODEL_INITIALIZATION_DETAILS"
+        ),
+    )
+
+    monkeypatch.setattr(
+        faster_whisper_provider,
+        "build_faster_whisper_provider",
+        builder,
+    )
+
+    with pytest.raises(expected_error) as error:
+
+        create_stt_provider(
+            make_default_stt_configuration(),
+        )
+
+    assert (
+        "PRIVATE_MODEL_INITIALIZATION_DETAILS"
+        not in str(error.value)
+    )
+
+    assert error.value.__suppress_context__ is True
+
+    builder.assert_called_once()
+
+
+def test_default_builder_invalid_provider_rejected(
+    monkeypatch,
+):
+
+    from app.services.voice_providers import (
+        faster_whisper_provider,
+    )
+
+    builder = Mock(
+        return_value=object(),
+    )
+
+    monkeypatch.setattr(
+        faster_whisper_provider,
+        "build_faster_whisper_provider",
+        builder,
+    )
+
+    with pytest.raises(VoiceConfigurationError):
+
+        create_stt_provider(
+            make_default_stt_configuration(),
+        )
+
+
+def test_default_factory_does_not_modify_global_flags():
+
+    original_flags = (
+        settings.voice_enabled,
+        settings.voice_stt_enabled,
+        settings.voice_tts_enabled,
+        settings.llm_enabled,
+    )
+
+    create_stt_provider(
+        make_default_stt_configuration(),
+    )
+
+    final_flags = (
+        settings.voice_enabled,
+        settings.voice_stt_enabled,
+        settings.voice_tts_enabled,
+        settings.llm_enabled,
+    )
+
+    assert final_flags == original_flags
+
+
+def test_default_factory_returns_independent_instances():
+
+    configuration = make_default_stt_configuration()
+
+    first = create_stt_provider(
+        configuration,
+    )
+
+    second = create_stt_provider(
+        configuration,
+    )
+
+    assert first is not second
+
+    assert first._model is None
+
+    assert second._model is None
+
+
+def test_tts_still_requires_explicit_builder():
+
+    configuration = make_default_stt_configuration(
+        voice_tts_enabled=True,
+    )
+
+    with pytest.raises(VoiceConfigurationError):
+
+        create_tts_provider(
+            configuration,
+        )

@@ -1,0 +1,31 @@
+# MADHU Voice AI dependencies
+# Python 3.11 - Windows x64
+# CPU INT8 speech recognition
+# Preserves all baseline dependency versions
+
+# Speech recognition
+faster-whisper==1.2.1
+ctranslate2==4.9.3
+
+# Audio processing
+av==18.1.1
+numpy==2.4.6
+
+# Model management
+huggingface-hub==0.36.2
+tokenizers==0.23.3
+filelock==4.5.3
+fsspec==2026.9.0
+
+# Inference runtime
+onnxruntime==1.32.0
+flatbuffers==26.12.11
+protobuf==7.37.0
+
+# Networking
+requests==2.34.2
+charset-normalizer==3.5.3
+urllib3==2.8.0
+
+# Supporting dependencies
+tqdm==4.70.1

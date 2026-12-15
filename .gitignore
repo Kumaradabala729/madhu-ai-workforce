@@ -40,3 +40,6 @@ build/
 # Temporary
 tmp/
 temp/
+
+# Python 3.11 virtual environment
+/apps/api/.venv311/

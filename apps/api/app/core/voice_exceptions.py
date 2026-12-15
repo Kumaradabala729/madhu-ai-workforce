@@ -211,3 +211,32 @@ class VoiceResponseError(VoiceError):
     default_message = (
         "The voice provider returned an invalid response."
     )
+
+
+# --------------------------------------------------
+# TRANSCRIPTION QUALITY ERRORS
+# --------------------------------------------------
+
+
+class VoiceQualityReviewRequiredError(VoiceResponseError):
+    """Raised when transcription quality requires review."""
+
+    retryable = False
+
+    error_code = "voice_quality_review_required"
+
+    default_message = (
+        "Speech recognition requires clarification."
+    )
+
+
+class VoiceQualityRejectedError(VoiceResponseError):
+    """Raised when transcription fails quality checks."""
+
+    retryable = False
+
+    error_code = "voice_quality_rejected"
+
+    default_message = (
+        "Speech recognition did not meet quality requirements."
+    )

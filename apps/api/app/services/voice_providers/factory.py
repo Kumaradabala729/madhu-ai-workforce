@@ -316,7 +316,6 @@ def _initialize_provider(
 # SPEECH-TO-TEXT PROVIDER FACTORY
 # --------------------------------------------------
 
-
 def create_stt_provider(
     configuration: Optional[Settings] = None,
     *,
@@ -328,12 +327,15 @@ def create_stt_provider(
     Global voice and speech-to-text functionality
     must both be enabled.
 
-    The returned provider must implement BaseSTTProvider
-    and its identifier must match the configured
-    speech recognition provider.
+    Faster Whisper is the default speech recognition
+    provider when no trusted builder is supplied.
 
-    Until the concrete Faster Whisper implementation
-    is available, a trusted builder must be supplied.
+    Provider initialization remains lazy. Creating
+    the provider does not load the speech engine,
+    download model files or perform transcription.
+
+    Explicit trusted builders remain supported for
+    dependency injection and isolated testing.
     """
 
     resolved = _resolve_configuration(
@@ -351,13 +353,28 @@ def create_stt_provider(
 
         raise VoiceConfigurationError()
 
+    if builder is None:
+
+        def default_builder(
+            provider_configuration: Settings,
+        ) -> BaseSTTProvider:
+
+            from app.services.voice_providers.faster_whisper_provider import (
+                build_faster_whisper_provider,
+            )
+
+            return build_faster_whisper_provider(
+                provider_configuration,
+            )
+
+        builder = default_builder
+
     return _initialize_provider(
         configuration=resolved,
         builder=builder,
         expected_type=BaseSTTProvider,
         expected_name=provider_name,
     )
-
 
 # --------------------------------------------------
 # TEXT-TO-SPEECH PROVIDER FACTORY
