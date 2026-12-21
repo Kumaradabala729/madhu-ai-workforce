@@ -1,3 +1,5 @@
+import uuid
+
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
 
@@ -19,6 +21,7 @@ router = APIRouter(
 )
 
 
+@router.get("/{organization_id}")
 def get_organization(
     organization_id: str,
     current_user=Depends(require_same_organization),
@@ -49,6 +52,8 @@ def get_organization(
         "name": organization.name,
         "slug": organization.slug,
     }
+
+
 @router.put("/{organization_id}")
 def update_organization_details(
     organization_id: str,

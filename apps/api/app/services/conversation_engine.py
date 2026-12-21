@@ -40,6 +40,15 @@ from app.services.llm_service import (
 
 from app.services.llm_providers.base import LLMError
 
+from app.services.customer_credentials import (
+    CustomerAuthenticationError,
+)
+
+from app.services.customer_session_service import (
+    CustomerSessionPersistenceError,
+)
+
+
 from app.services.intent_detection import detect_intent
 from app.services.lead_qualification import qualify_lead
 
@@ -606,9 +615,105 @@ class PreparedConversationGeneration:
         ConversationContextResolution
     ] = None
 
+    expected_language_version: Optional[int] = None
+
+    expected_employee_lifecycle_version: Optional[int] = None
+
+    expected_conversation_lifecycle_version: Optional[int] = None
+
 # --------------------------------------------------
 # CONVERSATION RESPONSE GENERATION
 # --------------------------------------------------
+
+
+def validate_generation_language_version(
+    conversation,
+    expected_language_version: Optional[int],
+) -> None:
+    """Reject stale voice generation without affecting text requests."""
+
+    if expected_language_version is None:
+        return
+
+    if (
+        type(expected_language_version) is not int
+        or not 1 <= expected_language_version <= 2147483647
+    ):
+
+        raise ConversationValidationError(
+            "Invalid expected language version"
+        )
+
+    actual_version = getattr(
+        conversation,
+        "language_version",
+        None,
+    )
+
+    if (
+        type(actual_version) is not int
+        or actual_version != expected_language_version
+    ):
+
+        raise ConversationConflictError(
+            "Conversation language changed during generation"
+        )
+
+
+def validate_generation_lifecycle_versions(
+    employee,
+    conversation,
+    expected_employee_version: Optional[int],
+    expected_conversation_version: Optional[int],
+    *,
+    require_versions: bool = False,
+) -> None:
+    """Reject stale lifecycle state before generation or persistence."""
+
+    if type(require_versions) is not bool:
+        raise ConversationValidationError(
+            "Invalid lifecycle validation mode"
+        )
+
+    if (
+        expected_employee_version is None
+        and expected_conversation_version is None
+        and not require_versions
+    ):
+        return
+
+    maximum = 9223372036854775807
+
+    for expected in (
+        expected_employee_version,
+        expected_conversation_version,
+    ):
+
+        if (
+            type(expected) is not int
+            or not 0 <= expected <= maximum
+        ):
+
+            raise ConversationValidationError(
+                "Invalid expected lifecycle revision"
+            )
+
+    for entity, expected in (
+        (employee, expected_employee_version),
+        (conversation, expected_conversation_version),
+    ):
+
+        actual = getattr(
+            entity,
+            "lifecycle_version",
+            None,
+        )
+
+        if type(actual) is not int or actual != expected:
+
+            raise ConversationConflictError(
+                "Lifecycle changed during voice generation"
+            )
 
 
 def prepare_conversation_generation(
@@ -620,6 +725,9 @@ def prepare_conversation_generation(
     *,
     service: Optional[LLMService] = None,
     enable_context_resolution: bool = False,
+    expected_language_version: Optional[int] = None,
+    expected_employee_lifecycle_version: Optional[int] = None,
+    expected_conversation_lifecycle_version: Optional[int] = None,
 ) -> PreparedConversationGeneration:
     """
     Generate an AI response without persisting messages.
@@ -697,6 +805,21 @@ def prepare_conversation_generation(
             conversation_uuid,
             lock_for_update=False,
         )
+    )
+
+    validate_generation_language_version(
+        conversation,
+        expected_language_version,
+    )
+
+    validate_generation_lifecycle_versions(
+        employee,
+        conversation,
+        expected_employee_lifecycle_version,
+        expected_conversation_lifecycle_version,
+        require_versions=(
+            expected_language_version is not None
+        ),
     )
 
     original_updated_at = conversation.updated_at
@@ -894,6 +1017,13 @@ def prepare_conversation_generation(
         ),
         intent_detection=intent_detection,
         context_resolution=context_resolution,
+        expected_language_version=expected_language_version,
+        expected_employee_lifecycle_version=(
+            expected_employee_lifecycle_version
+        ),
+        expected_conversation_lifecycle_version=(
+            expected_conversation_lifecycle_version
+        ),
     )
 
 
@@ -1248,6 +1378,9 @@ def validate_prepared_context_metadata(
 def persist_conversation_generation(
     db: Session,
     prepared: PreparedConversationGeneration,
+    *,
+    authorize=None,
+    validate_response=None,
 ) -> ConversationGenerationResponse:
     """
     Persist customer messages, assistant messages,
@@ -1376,6 +1509,21 @@ def persist_conversation_generation(
             )
         )
 
+        validate_generation_language_version(
+            conversation,
+            prepared.expected_language_version,
+        )
+
+        validate_generation_lifecycle_versions(
+            employee,
+            conversation,
+            prepared.expected_employee_lifecycle_version,
+            prepared.expected_conversation_lifecycle_version,
+            require_versions=(
+                prepared.expected_language_version is not None
+            ),
+        )
+
         # Reject stale generation results.
 
         if (
@@ -1385,6 +1533,16 @@ def persist_conversation_generation(
             raise ConversationConflictError(
                 "Conversation changed during AI generation"
             )
+
+        # Trusted internal authorization checkpoint.
+        if authorize is not None:
+
+            if not callable(authorize):
+                raise ConversationValidationError(
+                    "Invalid generation authorization"
+                )
+
+            authorize(db)
 
         # Calculate lead qualification using the locked
         # conversation and trusted server-side data.
@@ -1638,11 +1796,31 @@ def persist_conversation_generation(
         # action metadata and the internal AI action
         # atomically.
 
+        # Validate the customer-facing response inside
+        # the same transaction before committing.
+
+        if validate_response is not None:
+
+            if not callable(validate_response):
+                raise ConversationValidationError(
+                    "Invalid response validation callback"
+                )
+
+            validate_response(result)
+
+        # Recheck authorization immediately before commit.
+        if authorize is not None:
+            authorize(db)
+
         db.commit()
 
         return result
 
-    except ConversationEngineError:
+    except (
+        ConversationEngineError,
+        CustomerAuthenticationError,
+        CustomerSessionPersistenceError,
+    ):
 
         # Roll back all changes when a known conversation
         # engine exception occurs.

@@ -174,6 +174,14 @@ class STTRequest(VoiceSchema):
 
     language: Optional[VoiceLanguage] = None
 
+    # Internal hint from an authorized conversation.
+    # Never populate directly from public request data.
+    conversation_language: Optional[VoiceLanguage] = Field(
+        default=None,
+        repr=False,
+        exclude=True,
+    )
+
     include_timestamps: bool = False
 
 
@@ -242,6 +250,17 @@ class STTResponse(VoiceSchema):
     )
 
     language: VoiceLanguage
+
+    language_source: Optional[
+        Literal["explicit", "conversation", "automatic"]
+    ] = None
+
+    speech_samples: Optional[int] = Field(
+        default=None,
+        ge=1,
+        le=4800000,
+        strict=True,
+    )
 
     language_probability: Optional[float] = Field(
         default=None,

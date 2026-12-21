@@ -6,6 +6,7 @@ from typing import Callable, Optional, Type, TypeVar
 from app.core.config import Settings, settings
 
 from app.core.voice_exceptions import (
+    sanitize_voice_error,
     VoiceError,
     VoiceDisabledError,
     VoiceConfigurationError,
@@ -48,11 +49,11 @@ ProviderType = TypeVar(
 # --------------------------------------------------
 
 
-SUPPORTED_STT_PROVIDERS = frozenset(
-    {
-        "faster_whisper",
-    }
-)
+SUPPORTED_STT_PROVIDERS = frozenset({
+    "faster_whisper",
+    "indicconformer",
+    "multilingual",
+})
 
 
 # --------------------------------------------------
@@ -262,9 +263,9 @@ def _initialize_provider(
 
         provider = builder(configuration)
 
-    except VoiceError:
+    except VoiceError as error:
 
-        raise
+        raise sanitize_voice_error(error) from None
 
     except ImportError:
 
@@ -355,17 +356,27 @@ def create_stt_provider(
 
     if builder is None:
 
-        def default_builder(
-            provider_configuration: Settings,
-        ) -> BaseSTTProvider:
+        def default_builder(provider_configuration: Settings):
 
-            from app.services.voice_providers.faster_whisper_provider import (
-                build_faster_whisper_provider,
-            )
+            if provider_name == "faster_whisper":
+                from app.services.voice_providers.faster_whisper_provider import (
+                    build_faster_whisper_provider,
+                )
+                return build_faster_whisper_provider(provider_configuration)
 
-            return build_faster_whisper_provider(
-                provider_configuration,
-            )
+            if provider_name == "indicconformer":
+                from app.services.voice_providers.indicconformer_provider import (
+                    build_indicconformer_provider,
+                )
+                return build_indicconformer_provider(provider_configuration)
+
+            if provider_name == "multilingual":
+                from app.services.voice_providers.multilingual_provider import (
+                    build_multilingual_provider,
+                )
+                return build_multilingual_provider(provider_configuration)
+
+            raise VoiceConfigurationError()
 
         builder = default_builder
 

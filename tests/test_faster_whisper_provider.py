@@ -784,11 +784,15 @@ def test_exact_audio_bytes_sent_to_engine():
     assert args[0].getvalue() == request.audio_data
 
 
-def test_engine_transcription_options():
+@pytest.mark.parametrize("include_timestamps", [True, False])
+def test_engine_transcription_options(include_timestamps):
 
     provider, model, _ = make_provider()
 
-    run_transcription(provider)
+    run_transcription(
+        provider,
+        include_timestamps=include_timestamps,
+    )
 
     _, kwargs = model.transcribe.call_args
 
@@ -799,7 +803,7 @@ def test_engine_transcription_options():
         "best_of": 1,
         "temperature": 0.0,
         "condition_on_previous_text": False,
-        "without_timestamps": False,
+        "without_timestamps": not include_timestamps,
         "word_timestamps": False,
         "vad_filter": False,
     }

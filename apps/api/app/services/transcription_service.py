@@ -129,6 +129,7 @@ class TranscriptionService:
         provider_builder: Optional[
             STTProviderBuilder
         ] = None,
+        speech_gate=None,
     ) -> None:
 
         # None means use current application settings.
@@ -147,6 +148,14 @@ class TranscriptionService:
             raise VoiceConfigurationError()
 
         self._provider_builder = provider_builder
+
+        if (
+            speech_gate is not None
+            and not callable(speech_gate)
+        ):
+            raise VoiceConfigurationError()
+
+        self._speech_gate = speech_gate
 
         self._provider: Optional[
             BaseSTTProvider
@@ -393,6 +402,78 @@ class TranscriptionService:
 
             raise VoiceResponseError()
 
+        # Validate multilingual routing provenance.
+        if configuration.voice_stt_provider == "multilingual":
+
+            from app.services.voice_providers.conversation_language_policy import (
+                resolve_conversation_language,
+            )
+
+            from app.services.voice_providers.language_detection_policy import (
+                MIN_LANGUAGE_CONFIDENCE,
+            )
+
+            speech_samples = validated_response.speech_samples
+
+            if (
+                type(speech_samples) is not int
+                or not 0 < speech_samples <= audio_metadata.frame_count
+                or audio_metadata.sample_rate != 16000
+            ):
+                raise VoiceResponseError()
+
+            try:
+
+                decision = resolve_conversation_language(
+                    explicit_language=request.language,
+                    conversation_language=request.conversation_language,
+                    speech_samples=speech_samples,
+                )
+
+            except VoiceRequestError:
+
+                raise VoiceResponseError() from None
+
+            if validated_response.language_source != decision.source:
+
+                raise VoiceResponseError()
+
+            if decision.source in ("explicit", "conversation"):
+
+                if (
+                    validated_response.language != decision.language
+                    or validated_response.language_probability is not None
+                ):
+                    raise VoiceResponseError()
+
+            elif decision.source == "automatic":
+
+                probability = validated_response.language_probability
+
+                if (
+                    probability is None
+                    or probability < MIN_LANGUAGE_CONFIDENCE
+                ):
+                    raise VoiceResponseError()
+
+            else:
+
+                raise VoiceResponseError()
+
+        else:
+
+            # Standalone providers cannot claim multilingual
+            # routing provenance.
+            if (
+                validated_response.language_source is not None
+                or validated_response.speech_samples is not None
+            ):
+                raise VoiceResponseError()
+
+            if request.conversation_language is not None:
+
+                raise VoiceResponseError()
+
         # Reject unsolicited timestamp information.
         if (
             not request.include_timestamps
@@ -531,20 +612,49 @@ class TranscriptionService:
                     # PROVIDER INITIALIZATION
                     # ------------------------------
 
-                    provider = self._get_provider(
-                        configuration=configuration,
-                    )
-
-                    voice_deadline_context.checkpoint()
+                    if (
+                        validated_request.conversation_language
+                        is not None
+                        and configuration.voice_stt_provider
+                        != "multilingual"
+                    ):
+                        raise VoiceRequestError()
 
                     # ------------------------------
                     # TRANSCRIPTION EXECUTION
                     # ------------------------------
 
-                    response = provider.transcribe(
-                        validated_request,
-                        audio_metadata=audio_metadata,
-                    )
+                    if (
+                        configuration.voice_stt_provider
+                        == "multilingual"
+                    ):
+
+                        from app.services.voice_trusted_execution import (
+                            execute_trusted_multilingual,
+                        )
+
+                        response = execute_trusted_multilingual(
+                            None,
+                            validated_request,
+                            audio_metadata,
+                            speech_gate=self._speech_gate,
+                            provider_factory=lambda: self._get_provider(
+                                configuration=configuration,
+                            ),
+                        )
+
+                    else:
+
+                        provider = self._get_provider(
+                            configuration=configuration,
+                        )
+
+                        voice_deadline_context.checkpoint()
+
+                        response = provider.transcribe(
+                            validated_request,
+                            audio_metadata=audio_metadata,
+                        )
 
                     voice_deadline_context.checkpoint()
 

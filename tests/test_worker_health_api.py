@@ -4,17 +4,18 @@ from unittest.mock import Mock
 from fastapi.testclient import TestClient
 
 from app.main import app
-from app.core.security import get_current_user, require_admin
+from app.core.security import get_current_user
+from app.core.platform_security import require_platform_operator
 from app.api import worker_health
 
 
 client = TestClient(app)
 
 
-def override_admin():
+def override_platform_operator():
     return SimpleNamespace(
-        id="admin-test-id",
-        role="admin",
+        id="operator-test-id",
+        role="operator",
     )
 
 
@@ -43,7 +44,7 @@ def test_worker_health_returns_healthy_status(monkeypatch):
         health_mock,
     )
 
-    app.dependency_overrides[require_admin] = override_admin
+    app.dependency_overrides[require_platform_operator] = override_platform_operator
 
     try:
         response = client.get("/api/worker/health")
@@ -71,7 +72,7 @@ def test_worker_health_returns_stale_status(monkeypatch):
         Mock(return_value=expected),
     )
 
-    app.dependency_overrides[require_admin] = override_admin
+    app.dependency_overrides[require_platform_operator] = override_platform_operator
 
     try:
         response = client.get("/api/worker/health")
@@ -99,7 +100,7 @@ def test_worker_health_returns_failed_status(monkeypatch):
         Mock(return_value=expected),
     )
 
-    app.dependency_overrides[require_admin] = override_admin
+    app.dependency_overrides[require_platform_operator] = override_platform_operator
 
     try:
         response = client.get("/api/worker/health")
@@ -129,7 +130,7 @@ def test_worker_health_returns_not_started_status(monkeypatch):
         Mock(return_value=expected),
     )
 
-    app.dependency_overrides[require_admin] = override_admin
+    app.dependency_overrides[require_platform_operator] = override_platform_operator
 
     try:
         response = client.get("/api/worker/health")
@@ -140,7 +141,7 @@ def test_worker_health_returns_not_started_status(monkeypatch):
         teardown()
 
 
-def test_worker_health_rejects_non_admin():
+def test_worker_health_rejects_tenant_member():
     app.dependency_overrides[get_current_user] = lambda: (
         SimpleNamespace(role="member")
     )
@@ -149,18 +150,18 @@ def test_worker_health_rejects_non_admin():
         response = client.get("/api/worker/health")
 
         assert response.status_code == 403
-        assert response.json()["detail"] == "Admin access required"
+        assert response.json()["detail"] == "Platform access unavailable."
     finally:
         teardown()
 
 
-def test_worker_health_requires_authentication():
+def test_worker_health_denies_unauthenticated_access():
     app.dependency_overrides.clear()
 
     response = client.get("/api/worker/health")
 
-    assert response.status_code == 401
-    assert response.json()["detail"] == "Not authenticated"
+    assert response.status_code == 403
+    assert response.json()["detail"] == "Platform access unavailable."
 def test_worker_diagnostics_returns_metadata(monkeypatch):
     expected = {
         "worker": {
@@ -189,7 +190,7 @@ def test_worker_diagnostics_returns_metadata(monkeypatch):
         diagnostics_mock,
     )
 
-    app.dependency_overrides[require_admin] = override_admin
+    app.dependency_overrides[require_platform_operator] = override_platform_operator
 
     try:
         response = client.get("/api/worker/diagnostics")
@@ -206,7 +207,7 @@ def test_worker_diagnostics_returns_metadata(monkeypatch):
         teardown()
 
 
-def test_worker_diagnostics_rejects_non_admin():
+def test_worker_diagnostics_rejects_tenant_member():
     app.dependency_overrides[get_current_user] = lambda: (
         SimpleNamespace(role="member")
     )
@@ -215,15 +216,15 @@ def test_worker_diagnostics_rejects_non_admin():
         response = client.get("/api/worker/diagnostics")
 
         assert response.status_code == 403
-        assert response.json()["detail"] == "Admin access required"
+        assert response.json()["detail"] == "Platform access unavailable."
     finally:
         teardown()
 
 
-def test_worker_diagnostics_requires_authentication():
+def test_worker_diagnostics_denies_unauthenticated_access():
     app.dependency_overrides.clear()
 
     response = client.get("/api/worker/diagnostics")
 
-    assert response.status_code == 401
-    assert response.json()["detail"] == "Not authenticated"
+    assert response.status_code == 403
+    assert response.json()["detail"] == "Platform access unavailable."

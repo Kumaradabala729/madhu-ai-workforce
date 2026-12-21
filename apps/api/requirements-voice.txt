@@ -29,3 +29,7 @@ urllib3==2.8.0
 
 # Supporting dependencies
 tqdm==4.70.1
+
+# Indic multilingual speech recognition
+sherpa-onnx==2.0.4
+sherpa-onnx-core==2.0.4

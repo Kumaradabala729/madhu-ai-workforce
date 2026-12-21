@@ -2,6 +2,7 @@
 from app.models.ai_employee import AIEmployee
 from app.models.ai_employee_execution import AIEmployeeExecution
 from app.models.conversation import Conversation
+from app.models.customer_session import CustomerSession
 from app.models.invitation import OrganizationInvitation
 from app.models.message import Message
 from app.models.organization import Organization
@@ -14,10 +15,18 @@ from app.models.knowledge_entry import KnowledgeEntry
 from app.models.ai_action import AIAction
 
 
+from app.models.customer_language_confirmation import CustomerLanguageConfirmation
+
+from app.models.customer_voice_operation import CustomerVoiceOperation
+
+
 __all__ = [
+    "CustomerVoiceOperation",
+    "CustomerLanguageConfirmation",
     "AIEmployee",
     "AIEmployeeExecution",
     "Conversation",
+    "CustomerSession",
     "Message",
     "Organization",
     "User",
@@ -29,3 +38,4 @@ __all__ = [
     "KnowledgeEntry",
     "AIAction",
 ]
+from app.models.customer_voice_rate_limit import CustomerVoiceRateLimit

@@ -2,7 +2,7 @@
 import uuid
 from typing import Optional
 
-from sqlalchemy import ForeignKey, String, Text, text
+from sqlalchemy import BigInteger, CheckConstraint, ForeignKey, String, Text, UniqueConstraint, text
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.db.base import Base
@@ -10,6 +10,18 @@ from app.db.base import Base
 
 class AIEmployee(Base):
     __tablename__ = "ai_employees"
+
+    __table_args__ = (
+        UniqueConstraint(
+            "organization_id",
+            "id",
+            name="uq_ai_employee_org_id",
+        ),
+        CheckConstraint(
+            "lifecycle_version >= 0",
+            name="ck_ai_employee_lifecycle_version",
+        ),
+    )
 
     id: Mapped[uuid.UUID] = mapped_column(
         primary_key=True,
@@ -45,6 +57,13 @@ class AIEmployee(Base):
         nullable=False,
         default="en",
         server_default="en",
+    )
+
+    lifecycle_version: Mapped[int] = mapped_column(
+        BigInteger,
+        nullable=False,
+        default=0,
+        server_default="0",
     )
 
     status: Mapped[str] = mapped_column(

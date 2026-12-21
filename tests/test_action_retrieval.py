@@ -5,7 +5,8 @@ from uuid import UUID, uuid4
 
 import pytest
 
-from sqlalchemy import func, select, event
+from sqlalchemy import func, select, event, text
+from sqlalchemy.exc import IntegrityError
 
 from app.models.ai_action import AIAction
 
@@ -961,6 +962,15 @@ def test_closed_conversation_history(
 # --------------------------------------------------
 
 
+def test_conversation_cannot_change_tenant_independently(db, dataset):
+    record = dataset.records[0]
+    with pytest.raises(IntegrityError) as error:
+        with db.begin_nested():
+            record.conversation.organization_id = dataset.other_organization.id
+            db.flush()
+    assert error.value.orig.diag.constraint_name == "fk_conversation_employee_scope"
+    assert record.conversation.organization_id == dataset.organization.id
+
 
 @pytest.mark.parametrize(
     "corruption",
@@ -1007,9 +1017,24 @@ def test_inconsistent_action_hidden(
 
     elif corruption == "conversation_organization":
 
-        record.conversation.organization_id = (
-            dataset.other_organization.id
+        # The composite FK now prevents this write. Exercise the independent
+        # read guard against a legacy inconsistency in a transaction-local
+        # copy, without altering constraints or other sessions' rows.
+        db.execute(
+            text(
+                "CREATE TEMP TABLE conversations ON COMMIT DROP AS "
+                "SELECT * FROM public.conversations WHERE id = ANY(:ids)"
+            ),
+            {"ids": [row.conversation.id for row in dataset.records]},
         )
+        changed = db.execute(
+            text(
+                "UPDATE pg_temp.conversations SET organization_id = :org "
+                "WHERE id = :id RETURNING ai_employee_id"
+            ),
+            {"org": dataset.other_organization.id, "id": record.conversation.id},
+        )
+        assert changed.scalar_one() == dataset.employee.id
 
     elif corruption == "conversation_employee":
 

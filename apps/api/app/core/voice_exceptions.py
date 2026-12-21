@@ -240,3 +240,40 @@ class VoiceQualityRejectedError(VoiceResponseError):
     default_message = (
         "Speech recognition did not meet quality requirements."
     )
+
+
+# Exact trusted exception identities.
+_SAFE_VOICE_ERROR_TYPES = (
+    VoiceError,
+    VoiceDisabledError,
+    VoiceConfigurationError,
+    VoiceAuthenticationError,
+    VoiceRequestError,
+    VoiceAudioValidationError,
+    VoiceUnsupportedFormatError,
+    VoiceAudioTooLargeError,
+    VoiceAudioDurationError,
+    VoiceNoSpeechError,
+    VoiceTimeoutError,
+    VoiceConnectionError,
+    VoiceRateLimitError,
+    VoiceProviderError,
+    VoiceResourceBusyError,
+    VoiceResponseError,
+    VoiceQualityReviewRequiredError,
+    VoiceQualityRejectedError,
+)
+
+
+def sanitize_voice_error(error: Exception) -> VoiceError:
+    """Reconstruct a trusted error without private arguments."""
+
+    error_type = type(error)
+
+    if not any(
+        error_type is trusted_type
+        for trusted_type in _SAFE_VOICE_ERROR_TYPES
+    ):
+        return VoiceProviderError()
+
+    return error_type()

@@ -833,6 +833,142 @@ class FasterWhisperSTTProvider(BaseSTTProvider):
     # PUBLIC TRANSCRIPTION METHOD
     # --------------------------------------------------
 
+
+    def detect_language(
+        self,
+        request: STTRequest,
+        *,
+        audio_metadata: AudioMetadata,
+    ):
+        """Detect language using the existing local model."""
+
+        from app.services.voice_audio_preparation import (
+            prepare_pcm16_samples,
+        )
+
+        from app.services.voice_providers.language_detection_policy import (
+            assess_language_detection,
+        )
+
+        from app.core.voice_exceptions import (
+            VoiceError,
+            VoiceQualityReviewRequiredError,
+            VoiceAudioValidationError,
+            VoiceUnsupportedFormatError,
+            VoiceAudioTooLargeError,
+            VoiceAudioDurationError,
+        )
+
+        safe_errors = (
+            VoiceDisabledError,
+            VoiceConfigurationError,
+            VoiceRequestError,
+            VoiceResponseError,
+            VoiceProviderError,
+            VoiceResourceBusyError,
+            VoiceTimeoutError,
+            VoiceNoSpeechError,
+            VoiceQualityReviewRequiredError,
+            VoiceAudioValidationError,
+            VoiceUnsupportedFormatError,
+            VoiceAudioTooLargeError,
+            VoiceAudioDurationError,
+        )
+
+        if not self._request_lock.acquire(blocking=False):
+            raise VoiceResourceBusyError()
+
+        try:
+            if (
+                not self._configuration.voice_enabled
+                or not self._configuration.voice_stt_enabled
+            ):
+                raise VoiceDisabledError()
+
+            with voice_runtime.acquire(
+                max_concurrent_requests=1,
+            ):
+                with voice_deadline_context.activate(
+                    timeout_seconds=(
+                        self._configuration
+                        .voice_stt_timeout_seconds
+                    ),
+                ):
+                    validated, metadata = (
+                        self._validate_request(
+                            request,
+                            audio_metadata,
+                        )
+                    )
+
+                    if validated.language is not None:
+                        raise VoiceRequestError()
+
+                    samples = prepare_pcm16_samples(
+                        validated,
+                        metadata,
+                    )
+
+                    # Reject exact digital silence.
+                    # General speech detection is a separate gate.
+                    if not samples.any():
+                        raise VoiceNoSpeechError()
+
+                    voice_deadline_context.checkpoint()
+
+                    model = self._get_model()
+
+                    detector = getattr(
+                        model,
+                        "detect_language",
+                        None,
+                    )
+
+                    if not callable(detector):
+                        raise VoiceConfigurationError()
+
+                    voice_deadline_context.checkpoint()
+
+                    output = detector(
+                        audio=samples,
+                        vad_filter=False,
+                        language_detection_segments=1,
+                        language_detection_threshold=0.5,
+                    )
+
+                    voice_deadline_context.checkpoint()
+
+                    if (
+                        type(output) not in (tuple, list)
+                        or len(output) != 3
+                    ):
+                        raise VoiceResponseError()
+
+                    result = assess_language_detection(
+                        *output
+                    )
+
+                    voice_deadline_context.checkpoint()
+
+                    return result
+
+        except VoiceError as error:
+
+            if type(error) not in safe_errors:
+                raise VoiceProviderError() from None
+
+            raise type(error)() from None
+
+        except Exception:
+
+            voice_deadline_context.checkpoint()
+
+            raise VoiceProviderError() from None
+
+        finally:
+
+            self._request_lock.release()
+
     def transcribe(
         self,
         request: STTRequest,
@@ -914,7 +1050,7 @@ class FasterWhisperSTTProvider(BaseSTTProvider):
                                 best_of=1,
                                 temperature=0.0,
                                 condition_on_previous_text=False,
-                                without_timestamps=False,
+                                without_timestamps=not validated_request.include_timestamps,
                                 word_timestamps=False,
                                 vad_filter=False,
                             )

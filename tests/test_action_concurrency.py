@@ -32,7 +32,7 @@ from app.services.action_persistence import (
 
 TEST_DATABASE_NAME = "madhu_action_test"
 
-EXPECTED_REVISION = "2b5504a7ec5a"
+EXPECTED_REVISION = "b62e4f8c1a39"
 
 CUSTOMER_CONTENT = "What is the Python course fee?"
 

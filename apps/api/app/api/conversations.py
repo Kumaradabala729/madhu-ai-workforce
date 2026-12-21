@@ -54,6 +54,22 @@ from app.services.llm_providers.base import (
     LLMProviderError,
 )
 
+
+from app.schemas.conversation import (
+    ConversationLanguageUpdateRequest,
+    ConversationLanguageResponse,
+)
+
+from app.services.conversation_language_service import (
+    ConversationLanguageValidationError,
+    ConversationLanguageNotFoundError,
+    ConversationLanguageStateError,
+    ConversationLanguageConflictError,
+    ConversationLanguagePersistenceError,
+    get_conversation_language,
+    set_explicit_conversation_language,
+)
+
 router = APIRouter(
     prefix="/api/organizations/{organization_id}/ai-employees/{employee_id}/conversations",
     tags=["Conversations"],
@@ -930,3 +946,179 @@ def generate_conversation_message(
             status_code=500,
             detail="Unable to generate conversation response",
         ) from None
+
+# --------------------------------------------------
+# CONVERSATION LANGUAGE PREFERENCES
+# --------------------------------------------------
+
+def _language_http_error(error):
+
+    if isinstance(
+        error,
+        ConversationLanguageValidationError,
+    ):
+        return HTTPException(
+            status_code=422,
+            detail="Invalid language request",
+        )
+
+    if isinstance(
+        error,
+        ConversationLanguageNotFoundError,
+    ):
+        return HTTPException(
+            status_code=404,
+            detail="Conversation not found",
+        )
+
+    if isinstance(
+        error,
+        ConversationLanguageConflictError,
+    ):
+        return HTTPException(
+            status_code=409,
+            detail="Conversation language has changed",
+        )
+
+    if isinstance(
+        error,
+        ConversationLanguageStateError,
+    ):
+        return HTTPException(
+            status_code=409,
+            detail="Conversation language cannot be modified",
+        )
+
+    return HTTPException(
+        status_code=500,
+        detail="Conversation language operation failed",
+    )
+
+
+def _rollback_language_transaction(db):
+
+    try:
+        db.rollback()
+
+    except Exception:
+
+        raise HTTPException(
+            status_code=500,
+            detail="Conversation language operation failed",
+        ) from None
+
+
+@router.get(
+    "/{conversation_id}/language",
+    response_model=ConversationLanguageResponse,
+)
+def retrieve_conversation_language(
+    organization_id: str,
+    employee_id: str,
+    conversation_id: str,
+    current_user=Depends(require_admin),
+    db: Session = Depends(get_db),
+):
+
+    organization_uuid = validate_organization_id(
+        organization_id,
+        current_user,
+    )
+
+    employee_uuid = validate_employee_id(employee_id)
+
+    conversation_uuid = validate_conversation_id(
+        conversation_id
+    )
+
+    try:
+
+        get_employee(
+            db,
+            organization_uuid,
+            employee_uuid,
+        )
+
+        result = get_conversation_language(
+            db,
+            organization_id=organization_uuid,
+            employee_id=employee_uuid,
+            conversation_id=conversation_uuid,
+        )
+
+        return ConversationLanguageResponse.model_validate(
+            result
+        )
+
+    except HTTPException:
+        raise
+
+    except Exception as error:
+
+        _rollback_language_transaction(db)
+
+        raise _language_http_error(error) from None
+
+
+@router.patch(
+    "/{conversation_id}/language",
+    response_model=ConversationLanguageResponse,
+)
+def update_conversation_language(
+    organization_id: str,
+    employee_id: str,
+    conversation_id: str,
+    request: ConversationLanguageUpdateRequest,
+    current_user=Depends(require_admin),
+    db: Session = Depends(get_db),
+):
+
+    organization_uuid = validate_organization_id(
+        organization_id,
+        current_user,
+    )
+
+    employee_uuid = validate_employee_id(employee_id)
+
+    conversation_uuid = validate_conversation_id(
+        conversation_id
+    )
+
+    try:
+
+        get_employee(
+            db,
+            organization_uuid,
+            employee_uuid,
+        )
+
+        result = set_explicit_conversation_language(
+            db,
+            organization_id=organization_uuid,
+            employee_id=employee_uuid,
+            conversation_id=conversation_uuid,
+            language=request.language,
+            expected_version=request.expected_version,
+        )
+
+        response = (
+            ConversationLanguageResponse.model_validate(
+                result
+            )
+        )
+
+        db.commit()
+
+        return response
+
+    except HTTPException:
+
+        _rollback_language_transaction(db)
+
+        raise
+
+    except Exception as error:
+
+        _rollback_language_transaction(db)
+
+        raise _language_http_error(error) from None

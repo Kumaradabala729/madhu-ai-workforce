@@ -256,7 +256,7 @@ def test_tts_factory_export_identity():
 def test_supported_stt_providers():
 
     assert factory.SUPPORTED_STT_PROVIDERS == (
-        frozenset({"faster_whisper"})
+        frozenset({"faster_whisper", "indicconformer", "multilingual"})
     )
 
 
@@ -1358,7 +1358,10 @@ def test_standardized_voice_exception_preserved(
         ),
     )
 
-    assert error is original_error
+    assert error is not original_error
+    assert type(error) is error_class
+    assert str(error) == str(original_error)
+    assert error.args == original_error.args
 
     assert (
         error.retryable

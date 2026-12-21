@@ -57,6 +57,93 @@ class Settings(BaseSettings):
     )
 
     # --------------------------------------------------
+    # CUSTOMER RETENTION WORKER CONFIGURATION
+    # --------------------------------------------------
+
+    customer_voice_api_enabled: bool = False
+
+    customer_confirmation_session_rate_limit: int = Field(
+        default=10,
+        ge=1,
+        le=10000,
+    )
+
+    customer_confirmation_organization_rate_limit: int = Field(
+        default=60,
+        ge=1,
+        le=10000,
+    )
+
+    customer_confirmation_db_lock_timeout_ms: int = Field(
+        default=2000,
+        ge=100,
+        le=10000,
+    )
+
+    customer_confirmation_db_statement_timeout_ms: int = Field(
+        default=5000,
+        ge=1000,
+        le=30000,
+    )
+
+
+    customer_voice_session_rate_limit: int = Field(
+        default=6,
+        ge=1,
+        le=10000,
+    )
+
+    customer_voice_organization_rate_limit: int = Field(
+        default=30,
+        ge=1,
+        le=10000,
+    )
+
+    customer_voice_upload_timeout_seconds: int = Field(
+        default=30,
+        ge=1,
+        le=120,
+    )
+
+    customer_voice_db_lock_timeout_ms: int = Field(
+        default=2000,
+        ge=100,
+        le=10000,
+    )
+
+    customer_voice_db_statement_timeout_ms: int = Field(
+        default=5000,
+        ge=1000,
+        le=30000,
+    )
+
+    customer_retention_worker_enabled: bool = False
+
+    customer_retention_worker_interval_seconds: int = Field(
+        default=900,
+        ge=1,
+        le=86400,
+    )
+
+    customer_retention_worker_retry_interval_seconds: int = Field(
+        default=60,
+        ge=1,
+        le=86400,
+    )
+
+    customer_retention_worker_log_path: Path = (
+        LOG_DIR / "customer_retention_worker.log"
+    )
+
+    customer_retention_worker_heartbeat_path: Path = (
+        LOG_DIR / "customer_retention_worker.heartbeat"
+    )
+
+    customer_retention_worker_lock_path: Path = (
+        LOG_DIR / "customer_retention_worker.lock"
+    )
+
+    # --------------------------------------------------
     # LLM CONFIGURATION
     # --------------------------------------------------
 
@@ -103,7 +190,9 @@ class Settings(BaseSettings):
     voice_tts_enabled: bool = False
 
     voice_stt_provider: Literal[
-        "faster_whisper"
+        "faster_whisper",
+        "indicconformer",
+        "multilingual",
     ] = "faster_whisper"
 
     voice_stt_model: Literal[
@@ -112,6 +201,8 @@ class Settings(BaseSettings):
         "small",
         "medium",
         "large-v3",
+        "indicconformer-int8",
+        "multilingual-v1",
     ] = "base"
 
     voice_stt_device: Literal[
@@ -270,6 +361,39 @@ class Settings(BaseSettings):
             raise ValueError(
                 "Float16 speech processing is not "
                 "supported by the CPU configuration"
+            )
+
+        if self.voice_stt_provider in (
+            "indicconformer",
+            "multilingual",
+        ):
+            expected_model = (
+                "indicconformer-int8"
+                if self.voice_stt_provider == "indicconformer"
+                else "multilingual-v1"
+            )
+
+            if self.voice_stt_model != expected_model:
+                raise ValueError(
+                    "Incompatible speech recognition model"
+                )
+
+            if (
+                self.voice_stt_device != "cpu"
+                or self.voice_stt_compute_type != "int8"
+                or self.voice_max_concurrent_requests != 1
+                or self.voice_sample_rate != 16000
+            ):
+                raise ValueError(
+                    "Unsupported multilingual STT configuration"
+                )
+
+        elif self.voice_stt_model in (
+            "indicconformer-int8",
+            "multilingual-v1",
+        ):
+            raise ValueError(
+                "Incompatible speech recognition model"
             )
 
         return self

@@ -5559,3 +5559,604 @@ def test_generate_context_missing_collection_rollback(
     db.flush.assert_not_called()
 
     db.commit.assert_not_called()
+
+
+# --------------------------------------------------
+# VOICE LIFECYCLE EXECUTION SECURITY
+# --------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "target",
+    ["employee", "conversation", "language"],
+)
+def test_voice_engine_rejects_stale_preparation(
+    db,
+    context,
+    request_data,
+    llm_response,
+    monkeypatch,
+    target,
+):
+
+    context.employee.lifecycle_version = 0
+    context.conversation.lifecycle_version = 0
+    context.conversation.language_version = 1
+
+    if target == "employee":
+        context.employee.lifecycle_version = 2
+
+    elif target == "conversation":
+        context.conversation.lifecycle_version = 2
+
+    else:
+        context.conversation.language_version = 2
+
+    context_mock, history_mock, generation_mock = (
+        mock_preparation_dependencies(
+            monkeypatch,
+            context,
+            llm_response,
+        )
+    )
+
+    with pytest.raises(
+        engine.ConversationConflictError
+    ):
+
+        engine.prepare_conversation_generation(
+            db,
+            *context_args(context),
+            request_data,
+            expected_language_version=1,
+            expected_employee_lifecycle_version=0,
+            expected_conversation_lifecycle_version=0,
+        )
+
+    context_mock.assert_called_once()
+
+    history_mock.assert_not_called()
+    generation_mock.assert_not_called()
+
+    db.add_all.assert_not_called()
+    db.flush.assert_not_called()
+    db.commit.assert_not_called()
+
+
+def test_voice_engine_preparation_preserves_revisions(
+    db,
+    context,
+    request_data,
+    llm_response,
+    monkeypatch,
+):
+
+    context.employee.lifecycle_version = 5
+    context.conversation.lifecycle_version = 8
+    context.conversation.language_version = 1
+
+    _, _, generation_mock = (
+        mock_preparation_dependencies(
+            monkeypatch,
+            context,
+            llm_response,
+        )
+    )
+
+    result = engine.prepare_conversation_generation(
+        db,
+        *context_args(context),
+        request_data,
+        expected_language_version=1,
+        expected_employee_lifecycle_version=5,
+        expected_conversation_lifecycle_version=8,
+    )
+
+    assert result.expected_language_version == 1
+    assert result.expected_employee_lifecycle_version == 5
+    assert result.expected_conversation_lifecycle_version == 8
+
+    generation_mock.assert_called_once()
+
+    db.commit.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "target",
+    ["employee", "conversation", "language"],
+)
+def test_voice_engine_rejects_stale_persistence(
+    db,
+    context,
+    prepared,
+    monkeypatch,
+    target,
+):
+
+    from dataclasses import replace
+
+    context.employee.lifecycle_version = 0
+    context.conversation.lifecycle_version = 0
+    context.conversation.language_version = 1
+
+    guarded = replace(
+        prepared,
+        expected_language_version=1,
+        expected_employee_lifecycle_version=0,
+        expected_conversation_lifecycle_version=0,
+    )
+
+    if target == "employee":
+        context.employee.lifecycle_version = 2
+
+    elif target == "conversation":
+        context.conversation.lifecycle_version = 2
+
+    else:
+        context.conversation.language_version = 2
+
+    context_mock = mock_persistence_context(
+        monkeypatch,
+        context,
+    )
+
+    with pytest.raises(
+        engine.ConversationConflictError
+    ):
+
+        engine.persist_conversation_generation(
+            db,
+            guarded,
+        )
+
+    context_mock.assert_called_once_with(
+        db,
+        *context_args(context),
+        lock_for_update=True,
+    )
+
+    db.rollback.assert_called_once()
+    db.add_all.assert_not_called()
+    db.flush.assert_not_called()
+    db.commit.assert_not_called()
+
+
+def test_voice_engine_persists_matching_revisions(
+    db,
+    context,
+    prepared,
+    monkeypatch,
+):
+
+    from dataclasses import replace
+
+    context.employee.lifecycle_version = 5
+    context.conversation.lifecycle_version = 8
+    context.conversation.language_version = 1
+
+    guarded = replace(
+        prepared,
+        expected_language_version=1,
+        expected_employee_lifecycle_version=5,
+        expected_conversation_lifecycle_version=8,
+    )
+
+    mock_persistence_context(
+        monkeypatch,
+        context,
+    )
+
+    result = engine.persist_conversation_generation(
+        db,
+        guarded,
+    )
+
+    assert isinstance(
+        result,
+        ConversationGenerationResponse,
+    )
+
+    db.add_all.assert_called_once()
+    db.commit.assert_called_once()
+    db.rollback.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "target",
+    ["employee", "conversation", "language"],
+)
+@pytest.mark.parametrize("revision", [2, 10])
+def test_stale_voice_blocks_business_execution(
+    db,
+    context,
+    request_data,
+    llm_response,
+    monkeypatch,
+    target,
+    revision,
+):
+
+    context.employee.lifecycle_version = 0
+    context.conversation.lifecycle_version = 0
+    context.conversation.language_version = 1
+
+    _, _, generation_mock = (
+        mock_preparation_dependencies(
+            monkeypatch,
+            context,
+            llm_response,
+        )
+    )
+
+    prepared = engine.prepare_conversation_generation(
+        db,
+        *context_args(context),
+        request_data,
+        expected_language_version=1,
+        expected_employee_lifecycle_version=0,
+        expected_conversation_lifecycle_version=0,
+    )
+
+    generation_mock.assert_called_once()
+
+    db.rollback()
+
+    # Simulate a lifecycle transition after inference.
+    # Both entities remain active, reproducing an ABA
+    # transition without relying on status alone.
+
+    if target == "employee":
+        context.employee.lifecycle_version = revision
+
+    elif target == "conversation":
+        context.conversation.lifecycle_version = revision
+
+    else:
+        context.conversation.language_version = revision
+
+    context_mock = mock_persistence_context(
+        monkeypatch,
+        context,
+    )
+
+    qualification_mock = MagicMock(
+        side_effect=AssertionError(
+            "Stale execution reached qualification"
+        )
+    )
+
+    selection_mock = MagicMock(
+        side_effect=AssertionError(
+            "Stale execution reached action selection"
+        )
+    )
+
+    action_mock = MagicMock(
+        side_effect=AssertionError(
+            "Stale execution reached action persistence"
+        )
+    )
+
+    monkeypatch.setattr(
+        engine,
+        "qualify_conversation_message",
+        qualification_mock,
+    )
+
+    monkeypatch.setattr(
+        engine,
+        "select_qualification_action",
+        selection_mock,
+    )
+
+    monkeypatch.setattr(
+        engine,
+        "persist_selected_action",
+        action_mock,
+    )
+
+    with pytest.raises(
+        engine.ConversationConflictError
+    ):
+
+        engine.persist_conversation_generation(
+            db,
+            prepared,
+        )
+
+    context_mock.assert_called_once_with(
+        db,
+        *context_args(context),
+        lock_for_update=True,
+    )
+
+    qualification_mock.assert_not_called()
+    selection_mock.assert_not_called()
+    action_mock.assert_not_called()
+
+    db.add_all.assert_not_called()
+    db.flush.assert_not_called()
+    db.commit.assert_not_called()
+
+    assert db.rollback.call_count == 2
+
+
+
+# Customer generation transactional authorization.
+
+
+def test_customer_authorization_transaction_success(
+    db, context, prepared, monkeypatch,
+):
+
+    from unittest.mock import Mock
+
+    mock_persistence_context(monkeypatch, context)
+
+    authorize = Mock()
+
+    result = engine.persist_conversation_generation(
+        db,
+        prepared,
+        authorize=authorize,
+    )
+
+    assert result is not None
+    assert authorize.call_count == 2
+
+    for call in authorize.call_args_list:
+        assert call.args == (db,)
+
+    db.commit.assert_called_once()
+    db.rollback.assert_not_called()
+
+
+@pytest.mark.parametrize("checkpoint", [1, 2])
+@pytest.mark.parametrize(
+    "error_name",
+    [
+        "authentication",
+        "persistence",
+    ],
+)
+def test_customer_authorization_failure_rolls_back(
+    db,
+    context,
+    prepared,
+    monkeypatch,
+    checkpoint,
+    error_name,
+):
+
+    from unittest.mock import Mock
+
+    from app.services.customer_credentials import (
+        CustomerAuthenticationError,
+    )
+
+    from app.services.customer_session_service import (
+        CustomerSessionPersistenceError,
+    )
+
+    mock_persistence_context(monkeypatch, context)
+
+    error_class = (
+        CustomerAuthenticationError
+        if error_name == "authentication"
+        else CustomerSessionPersistenceError
+    )
+
+    authorize = Mock(
+        side_effect=(
+            [None] * (checkpoint - 1)
+            + [error_class()]
+        )
+    )
+
+    with pytest.raises(error_class):
+
+        engine.persist_conversation_generation(
+            db,
+            prepared,
+            authorize=authorize,
+        )
+
+    assert authorize.call_count == checkpoint
+
+    db.commit.assert_not_called()
+    db.rollback.assert_called_once()
+
+    if checkpoint == 1:
+
+        db.add.assert_not_called()
+        db.flush.assert_not_called()
+
+        engine.persist_selected_action.assert_not_called()
+
+
+def test_customer_authorization_checkpoint_order(
+    db, context, prepared, monkeypatch,
+):
+
+    mock_persistence_context(monkeypatch, context)
+
+    events = []
+
+    def authorize(session):
+
+        assert session is db
+
+        events.append("authorize")
+
+    def flush(*args, **kwargs):
+
+        events.append("flush")
+
+    def commit(*args, **kwargs):
+
+        events.append("commit")
+
+    db.flush.side_effect = flush
+    db.commit.side_effect = commit
+
+    engine.persist_conversation_generation(
+        db,
+        prepared,
+        authorize=authorize,
+    )
+
+    assert events.count("authorize") == 2
+    assert events.count("commit") == 1
+    assert "flush" in events
+
+    first = events.index("authorize")
+    last = len(events) - 1 - events[::-1].index("authorize")
+
+    assert first < events.index("flush")
+    assert last > events.index("flush")
+    assert events[-2:] == ["authorize", "commit"]
+
+
+@pytest.mark.parametrize(
+    "authorize",
+    [False, True, 1, "invalid", {}],
+)
+def test_customer_invalid_authorization_callback(
+    db, context, prepared, monkeypatch, authorize,
+):
+
+    mock_persistence_context(monkeypatch, context)
+
+    with pytest.raises(engine.ConversationValidationError):
+
+        engine.persist_conversation_generation(
+            db,
+            prepared,
+            authorize=authorize,
+        )
+
+    db.commit.assert_not_called()
+    db.rollback.assert_called_once()
+    db.add.assert_not_called()
+    db.flush.assert_not_called()
+
+
+
+def test_precommit_response_validation_success(
+    db, context, prepared, monkeypatch,
+):
+
+    from unittest.mock import Mock
+
+    mock_persistence_context(monkeypatch, context)
+
+    validate_response = Mock()
+
+    result = engine.persist_conversation_generation(
+        db,
+        prepared,
+        validate_response=validate_response,
+    )
+
+    validate_response.assert_called_once_with(result)
+
+    db.commit.assert_called_once()
+    db.rollback.assert_not_called()
+
+
+def test_precommit_response_validation_failure(
+    db, context, prepared, monkeypatch,
+):
+
+    from unittest.mock import Mock
+
+    from app.services.customer_voice_response import (
+        CustomerVoiceResponseError,
+    )
+
+    mock_persistence_context(monkeypatch, context)
+
+    validate_response = Mock(
+        side_effect=CustomerVoiceResponseError()
+    )
+
+    authorize = Mock()
+
+    with pytest.raises(engine.ConversationPersistenceError):
+
+        engine.persist_conversation_generation(
+            db,
+            prepared,
+            authorize=authorize,
+            validate_response=validate_response,
+        )
+
+    validate_response.assert_called_once()
+
+    assert authorize.call_count == 1
+
+    db.commit.assert_not_called()
+    db.rollback.assert_called_once()
+
+
+def test_precommit_response_validation_order(
+    db, context, prepared, monkeypatch,
+):
+
+    mock_persistence_context(monkeypatch, context)
+
+    events = []
+
+    def authorize(session):
+
+        assert session is db
+
+        events.append("authorize")
+
+    def validate_response(result):
+
+        assert result is not None
+
+        events.append("validate_response")
+
+    def commit():
+
+        events.append("commit")
+
+    db.commit.side_effect = commit
+
+    engine.persist_conversation_generation(
+        db,
+        prepared,
+        authorize=authorize,
+        validate_response=validate_response,
+    )
+
+    assert events == [
+        "authorize",
+        "validate_response",
+        "authorize",
+        "commit",
+    ]
+
+
+@pytest.mark.parametrize(
+    "callback",
+    [False, True, 1, "invalid", {}],
+)
+def test_precommit_response_invalid_callback(
+    db, context, prepared, monkeypatch, callback,
+):
+
+    mock_persistence_context(monkeypatch, context)
+
+    with pytest.raises(engine.ConversationValidationError):
+
+        engine.persist_conversation_generation(
+            db,
+            prepared,
+            validate_response=callback,
+        )
+
+    db.commit.assert_not_called()
+    db.rollback.assert_called_once()
