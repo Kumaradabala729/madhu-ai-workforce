@@ -43,3 +43,8 @@ temp/
 
 # Python 3.11 virtual environment
 /apps/api/.venv311/
+
+# Local CPython and isolated Windows environments
+/apps/api/.python314/
+/apps/api/.venv314/
+/apps/api/.venv314-voice/

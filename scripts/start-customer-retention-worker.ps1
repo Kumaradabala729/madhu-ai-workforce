@@ -2,7 +2,7 @@
 
 $RepoRoot = Split-Path -Parent $PSScriptRoot
 $ApiRoot = Join-Path $RepoRoot "apps\api"
-$Python = Join-Path $ApiRoot ".venv\Scripts\python.exe"
+$Python = Join-Path $ApiRoot ".venv314\Scripts\python.exe"
 
 if (-not (Test-Path $Python)) {
     throw "Baseline Python environment not found."

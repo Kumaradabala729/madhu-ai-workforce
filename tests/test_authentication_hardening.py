@@ -7,7 +7,10 @@ import pytest
 
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
-from jose import JWTError, jwt
+import jwt
+from jwt import InvalidTokenError as JWTError
+from pydantic import ValidationError
+from app.core.config import Settings
 
 from app.api import auth
 from app.core import security
@@ -141,7 +144,7 @@ def test_wrong_signing_key(configuration):
 
     token = jwt.encode(
         valid_payload(),
-        "different-test-signing-key",
+        "different-test-signing-key-" * 3,
         algorithm="HS256",
     )
 
@@ -196,6 +199,46 @@ def test_invalid_issuance_subject(configuration):
     with pytest.raises(ValueError):
 
         security.create_access_token("invalid-user")
+
+
+@pytest.mark.parametrize("algorithm", ["HS384", "RS256", "none", ""])
+def test_configuration_rejects_unapproved_algorithm(configuration, algorithm):
+    with pytest.raises(ValidationError) as error:
+        Settings(
+            _env_file=None,
+            database_url="postgresql://localhost/test",
+            jwt_secret_key=configuration.jwt_secret_key,
+            jwt_algorithm=algorithm,
+        )
+    assert [item["loc"] for item in error.value.errors()] == [("jwt_algorithm",)]
+
+
+def test_short_signing_secret_fails_closed(configuration):
+    token = sign(configuration, valid_payload())
+    configuration.jwt_secret_key = "too-short"
+    with pytest.raises(jwt.InvalidKeyError):
+        security.create_access_token(str(uuid4()))
+    with pytest.raises(JWTError, match="Invalid or expired token"):
+        security.decode_access_token(token)
+
+
+def test_signed_token_with_unexpected_audience_is_rejected(configuration):
+    payload = dict(valid_payload(), aud="another-application")
+    with pytest.raises(JWTError, match="Invalid or expired token"):
+        security.decode_access_token(sign(configuration, payload))
+
+
+@pytest.mark.parametrize("minutes", [1, 60, 1440])
+def test_access_token_wire_contract(configuration, minutes):
+    subject = str(uuid4())
+    before = int(datetime.now(timezone.utc).timestamp())
+    token = security.create_access_token(subject, expires_minutes=minutes)
+    claims = jwt.decode(token, configuration.jwt_secret_key, algorithms=["HS256"])
+    after = int(datetime.now(timezone.utc).timestamp())
+    assert set(claims) == {"sub", "exp"}
+    assert claims["sub"] == subject
+    assert type(claims["exp"]) is int
+    assert before <= claims["exp"] - minutes * 60 <= after
 
 
 @pytest.fixture

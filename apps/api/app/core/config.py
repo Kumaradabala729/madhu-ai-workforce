@@ -23,7 +23,7 @@ class Settings(BaseSettings):
 
     jwt_secret_key: str
 
-    jwt_algorithm: str = "HS256"
+    jwt_algorithm: Literal["HS256"] = "HS256"
 
     # --------------------------------------------------
     # NOTIFICATION WORKER CONFIGURATION

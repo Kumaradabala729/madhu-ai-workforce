@@ -1,35 +1,19 @@
-# MADHU Voice AI dependencies
-# Python 3.11 - Windows x64
-# CPU INT8 speech recognition
-# Preserves all baseline dependency versions
-
-# Speech recognition
-faster-whisper==1.2.1
-ctranslate2==4.9.3
-
-# Audio processing
-av==18.1.1
-numpy==2.4.6
-
-# Model management
-huggingface-hub==0.36.2
-tokenizers==0.23.3
-filelock==4.5.3
-fsspec==2026.9.0
-
-# Inference runtime
-onnxruntime==1.32.0
-flatbuffers==26.12.11
-protobuf==7.37.0
-
-# Networking
-requests==2.34.2
-charset-normalizer==3.5.3
-urllib3==2.8.0
-
-# Supporting dependencies
-tqdm==4.70.1
-
-# Indic multilingual speech recognition
-sherpa-onnx==2.0.4
-sherpa-onnx-core==2.0.4
+# Additional CPU speech dependencies. Install together with requirements-baseline.txt.
+# Verified binary wheels only. Install with --only-binary=:all: --require-hashes.
+av==18.1.1 --hash=sha256:2f93f859e0705abe2958889ef08699db44a3ff11964e1bbe2a6beb95a680e248
+charset-normalizer==3.5.3 --hash=sha256:b66a0e045cf859d7418f26a554509b65f21ebb6d90a95152460781939e8264f4
+ctranslate2==4.9.3 --hash=sha256:ed1d14a7ccdedcb2776b2e6a12753adb20daa48e971f4cb382e1848b5b1e9bcd
+faster-whisper==1.2.1 --hash=sha256:79a66ad50688c0b794dd501dc340a736992a6342f7f95e5811be60b5224a26a7
+filelock==4.5.3 --hash=sha256:06886998a31a109eba424856c325ba935bc3a3d4c78e902b64a0179780f33ea9
+flatbuffers==26.12.11 --hash=sha256:d66fbef33012bcb895eed8254f91ced8c3d5ef4ed6019ae3fe96195edd53e6b3
+fsspec==2026.9.0 --hash=sha256:8dd6e646e99ea382bd85f97a45e6b526a442d79423a7dc673f1e2756d05fcb5f
+huggingface-hub==0.36.2 --hash=sha256:48f0c8eac16145dfce371e9d2d7772854a4f591bcb56c9cf548accf531d54270
+numpy==2.4.6 --hash=sha256:b507f5c4c1d508876d1819b6bf9a49d365b96320b5d4993426b33a23ca4b8261
+onnxruntime==1.32.0 --hash=sha256:2b08ee990d00ab2ee129c5e039f7339963335a4d76f5bd22bfb4f896ae1cec0a
+protobuf==7.37.0 --hash=sha256:ede61b5c93df06bbb412067ea5b07cd150e1eddafe368a4434186947a4ae4522
+requests==2.34.2 --hash=sha256:2a0d60c172f83ac6ab31e4554906c0f3b3588d37b5cb939b1c061f4907e278e0
+sherpa-onnx==2.0.4 --hash=sha256:750c9ebaddfb3de27e27dd78385d8a0dea9f8c333f4678e8aa05f959150983f5
+sherpa-onnx-core==2.0.4 --hash=sha256:c4ae7a06bedc35b52f1278c2dbddd5d33758ae0573a11357bcf87577c8502574
+tokenizers==0.23.3 --hash=sha256:1f0823bb00c5fdc98e487354d54dd55a03848d61a1a0bf29a68c77f24f3b26c3
+tqdm==4.70.1 --hash=sha256:c293e525e6fef9c20e8728fd4612df02a0aa31bb5fe91ecd93e123b1b7bffa73
+urllib3==2.8.0 --hash=sha256:0cf3cae568d36aa9576b28dfb35f11328f1cb974ca7647d9475ebb86c75ac6e3

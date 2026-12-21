@@ -5,7 +5,8 @@ from uuid import UUID
 
 from fastapi import Depends, HTTPException, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
-from jose import JWTError, jwt
+import jwt
+from jwt import InvalidTokenError
 from pwdlib import PasswordHash
 from sqlalchemy.orm import Session
 
@@ -17,6 +18,7 @@ from app.repositories.user_repository import get_user_by_id
 password_hash = PasswordHash.recommended()
 
 security = HTTPBearer()
+access_tokens = jwt.PyJWT(options={"enforce_minimum_key_length": True})
 
 
 def hash_password(password: str) -> str:
@@ -62,10 +64,10 @@ def create_access_token(
         "exp": expire,
     }
 
-    return jwt.encode(
+    return access_tokens.encode(
         payload,
         settings.jwt_secret_key,
-        algorithm=settings.jwt_algorithm,
+        algorithm="HS256",
     )
 
 
@@ -75,17 +77,16 @@ def decode_access_token(token: str) -> dict:
         type(token) is not str
         or not 1 <= len(token) <= 8192
     ):
-        raise JWTError("Invalid access token")
+        raise InvalidTokenError("Invalid access token")
 
     try:
 
-        payload = jwt.decode(
+        payload = access_tokens.decode(
             token,
             settings.jwt_secret_key,
-            algorithms=[settings.jwt_algorithm],
+            algorithms=["HS256"],
             options={
-                "require_exp": True,
-                "require_sub": True,
+                "require": ["exp", "sub"],
                 "verify_exp": True,
                 "verify_sub": True,
             },
@@ -105,9 +106,9 @@ def decode_access_token(token: str) -> dict:
 
         return payload
 
-    except (JWTError, ValueError, TypeError, OverflowError):
+    except (jwt.PyJWTError, ValueError, TypeError, OverflowError, RecursionError):
 
-        raise JWTError("Invalid or expired token") from None
+        raise InvalidTokenError("Invalid or expired token") from None
 
 
 def get_current_user_id(
@@ -117,7 +118,7 @@ def get_current_user_id(
 
     try:
         payload = decode_access_token(token)
-    except JWTError:
+    except InvalidTokenError:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid or expired token",
