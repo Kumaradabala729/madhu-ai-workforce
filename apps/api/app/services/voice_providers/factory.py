@@ -405,9 +405,8 @@ def create_tts_provider(
 
     The returned provider must implement BaseTTSProvider.
 
-    A trusted builder is required until a concrete
-    speech synthesis engine has been selected and
-    configured.
+    A trusted builder is required. The offline SYSPIN
+    evaluation uses build_syspin_provider explicitly.
 
     No default or fallback TTS engine is initialized.
     """
