@@ -80,24 +80,36 @@ These are full-file times on the local CPU. They include model loading on a voic
 
 The API and voice environments matched all 48 and 65 pinned versions respectively. Each passed pip check, 489 focused tests and 8,589 full tests with disposable PostgreSQL 17.11. Each full run reported one Starlette TestClient deprecation. The migration, downgrade, re-upgrade and synthetic backup restore passed again. The web app passed lint and its production build. All six production switches remained off.
 
-The original synthesis check with a loaded session remains open. Windows reported less than 5 GiB of available commit even with more than 6 GiB of available physical RAM. Keep both memory thresholds. A separate run released the model between requests and passed all 12 audio checks. Telugu synthesis took 3.108 to 5.548 seconds per complete clip with model reload. The two runs measure different workloads.
+The first attempts stopped when available commit fell below 5 GiB. A separate run released the model between requests and passed all 12 audio checks. Telugu synthesis took 3.108 to 5.548 seconds per complete clip with model reload.
+
+On 22 December the unchanged 12-clip check also passed with the session retained. The 36 additional Telugu requests passed audio validation. Complete-file latency on that batch had a median of 2.502 seconds and a nearest-rank p95 of 3.209 seconds. These figures include model changes. They do not measure time to first audible speech or interruption latency. Keep the existing memory thresholds for each new run.
 
 ### Telugu intelligibility diagnostic
 
-The local IndicConformer recognizer processed both sets of clean Telugu clips, releasing the recognizer between requests. These are character edits against the same five prompts after NFC normalization and removal of whitespace and punctuation. Each voice had 272 reference code points per set.
+The local IndicConformer recognizer processed all three sets of clean Telugu clips, releasing the recognizer between requests. These are character edits against the same five prompts after NFC normalization and removal of whitespace and punctuation. Each voice had 272 reference code points per set.
 
 | Synthetic take | Female | Male |
 | --- | ---: | ---: |
 | Original laptop | 0 / 272 (0%) | 8 / 272 (2.94%) |
-| Second laptop | 21 / 272 (7.72%) | 5 / 272 (1.84%) |
+| Second laptop, model reload | 21 / 272 (7.72%) | 5 / 272 (1.84%) |
+| Second laptop, session retained | 10 / 272 (3.68%) | 4 / 272 (1.47%) |
 
-The ordering reversed between takes. The course-name prompt accounted for 20 of the 21 female-voice edits in the second set. Both male takes had three edits on the fee example. Recognition errors can contribute to the counts. Have listeners repeat the course names, amount and instalments before showing them the text. No regional or quality ranking follows from this small diagnostic.
+The ordering reversed between takes. The course-name prompt accounted for 20 of the 21 female-voice edits in the reload set. The first two male takes had three edits each on the fee example. Recognition errors can contribute to the counts. Have listeners repeat the course names, amount and instalments before showing them the text. No regional or quality ranking follows from this small diagnostic.
 
-### Remaining Day 85 validation
+### Customer-care evaluation
 
-- Rerun the original 12-clip synthesis check with the session retained and both memory checks satisfied.
-- Render the 36 regional requests that passed schema and token checks. They include names, dates, amounts and short responses. Place names alone cannot demonstrate a regional accent.
+The separate offline audition covers 14 fictional situations in each of Telugu, Hindi and English. A second Telugu voice adds 14 comparisons. All 56 clean files match their source hashes and all 56 office mixes match the clean frame counts. The extra Telugu voice is [Piper Venkatesh](https://huggingface.co/rhasspy/piper-voices/tree/97f2183611472245675bc257b5849a85ad0e853e/te/te_IN/venkatesh/medium). Its district accent is unverified. No production provider was selected. Humor is limited to opt-in scripted examples. The existing production defaults remain disabled.
+
+### Final regression check
+
+The API and voice environments each passed 489 focused tests and 8,589 full tests, including the PostgreSQL cases. Both dependency checks passed. Both full runs reported one Starlette TestClient deprecation warning. The disposable server stopped after the tests. All six production switches remained off.
+
+### Remaining validation and deferred work
+
+- The owner deferred voice training. Keep consent, commercial training rights, model choice and any paid commitment subject to review. The naturalness target remains above 4.5 out of 5.
+- Resume customer-care recognition independently of training when sufficient memory is available. Keep scores separate from listening approval.
+- Recheck short Hindi replies and English timestamps on permitted human recordings. Preserve the timestamp tolerance and rejection of invalid outputs.
 - Collect blinded feedback from native speakers in Andhra Pradesh and Telangana. The offline listening exercise includes five voice pairs and ten timing pairs. Timing variants add 160 ms of silence to a quiet interval in the same take. Compare the original and simulated phone channels separately.
 - Evaluate real calls, interruptions, latency, mixed-language understanding and pronunciation. The current adapter requires single-script input. Obtain owner approval before selecting a voice or changing the production design.
 
-Only source, tests and documentation belong in this checkpoint. Models, audio, local evaluation tools and individual ratings stay outside Git. Day 85 remains open for voice validation.
+Only source, tests and documentation belong in this checkpoint. Models, audio, local evaluation tools and individual ratings stay outside Git. The Day 85 development checkpoint is complete. Voice quality approval and production release remain pending.
