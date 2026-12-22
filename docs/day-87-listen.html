@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; media-src 'self' file:; script-src 'unsafe-inline'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>MADHU · Day 87 listening comparison</title>
+<style>
+body{font:17px/1.5 system-ui;background:#f3f6f5;color:#153633;margin:30px auto;padding:0 16px;max-width:800px}
+section{padding:20px;background:white;border-radius:15px;margin:20px auto}
+h1,h2{line-height:1.2}h2{font-size:20px;margin:0 0 18px}
+button,select{font:inherit;padding:9px;border-radius:8px;border:1px solid #2e685e}
+button{color:white;background:#13594c;cursor:pointer}
+audio{width:100%;display:block;margin:4px 0 16px}
+footer{position:sticky;bottom:0;padding:14px;background:#e0ecea}
+</style>
+<header>MADHU / DAY 87 / తెలుగు</header>
+<h1>ఏది సహజంగా అనిపించింది?</h1>
+<p>Listen to A and B. The same synthetic voice says the same words with different pauses. Choose the more conversational version. Listen for rushed words, unnatural gaps and clicks.</p>
+<p>Skip any pair. Your answers stay in this tab until downloaded. Save before closing.</p>
+<main></main>
+<footer><button>Download my choices</button> <output aria-live="polite"></output></footer>
+<script>
+const trials=/*TRIALS*/[],run="RUN_ID",main=document.querySelector("main");
+const picks=[];
+function add(parent,tag,value=""){const el=document.createElement(tag);el.textContent=value;parent.append(el);return el}
+function count(){document.querySelector("output").textContent=picks.filter(p=>p.choice).length+" / "+trials.length+" reviewed"}
+if(!trials.length)add(main,"p","Generate the local page with scripts/day87_pauses.py and open tmp/day87/Listen.html.");
+for(const [id,voice,topic] of trials){
+ const row=add(main,"section"),pick={id,voice,topic,choice:""};
+ picks.push(pick);
+ add(row,"h2",id+" · "+topic+" · "+voice);
+ for(const version of ["A","B"]){
+  const label=add(row,"label",version),audio=add(label,"audio");
+  audio.controls=true;audio.preload="metadata";audio.src=run+"/"+id+"-"+version+".wav";
+  audio.onplay=()=>document.querySelectorAll("audio").forEach(other=>{if(other!==audio)other.pause()});
+ }
+ const select=add(add(row,"label","My choice  "),"select");
+ for(const choice of ["Skip","A","B","No difference","Both need work"])add(select,"option",choice);
+ select.onchange=()=>{pick.choice=select.selectedIndex?select.value:"";count()};
+}
+count();
+document.querySelector("button").onclick=()=>{
+ const a=document.createElement("a");
+ a.href=URL.createObjectURL(new Blob([JSON.stringify({run,picks},null,2)],{type:"application/json"}));
+ a.download="madhu-day87-"+run+".json";a.click();setTimeout(()=>URL.revokeObjectURL(a.href),3000);
+};
+</script>
+</html>
