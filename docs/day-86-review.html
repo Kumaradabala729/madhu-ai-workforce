@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>MADHU · Day 86 conversation review</title>
+<style>
+*{box-sizing:border-box}body{margin:auto;max-width:790px;padding:24px;background:#f3f5f2;color:#142f31;font:17px/1.6 system-ui,"Nirmala UI",sans-serif}header{margin:24px 0}small,strong{color:#146760}h1{line-height:1.2;margin:8px 0}article{background:white;border:1px solid #dce5df;border-radius:18px;padding:22px;margin:20px 0}blockquote{margin:10px 0;padding:14px;border-radius:12px;background:#eff3f6;font-size:19px}blockquote+blockquote{background:#def3ec}label{display:block;margin-top:15px}select,textarea,button{font:inherit;border:1px solid #658f8b;border-radius:8px;padding:8px}textarea{width:100%}button{background:#125852;color:white;cursor:pointer}output{margin-left:10px}
+</style>
+<header><small>MADHU / DAY 86</small>
+<h1>Would you say it this way?</h1>
+<p>Read each customer line and the proposed MADHU reply aloud. These are authored examples with fictional prices, not recordings or live model output. Rate the wording for your region. Skip unfamiliar varieties.</p>
+<p>1 means unnatural and 5 means effortless. Note awkward words, tone or humor and suggest what you would say. Avoid personal details. Ratings stay in this tab until you download them. Closing or refreshing clears them.</p>
+</header>
+<main></main>
+<button type="button">Download my review</button><output aria-live="polite"></output>
+<script>
+const cases = [
+["Opening","హలో, ఇది ఇన్‌స్టిట్యూటేనా?","అవునండి, నేను మధు, ఇక్కడి AI అసిస్టెంట్‌ని. ఏం తెలుసుకోవాలండి?"],
+["Fee enquiry","పైథాన్ కోర్సు ఫీజు ఎంతండీ?","పైథాన్ కోర్సు ఫీజు పదిహేను వేల రూపాయలండి."],
+["Course correction","పైథాన్ కాదండి, జావా గురించి అడుగుతున్నా.","సరేనండి, జావా కోర్సు గురించి ఏం తెలుసుకోవాలి?"],
+["Telangana phrasing","ఫీజు ఎంతైతది?","ఏ కోర్సు ఫీజు గురించి అడుగుతున్నారండి?"],
+["Schedule","నెక్స్ట్ బ్యాచ్ ఎప్పుడండి?","తేదీ ఇంకా ఖరారు కాలేదండి. కావాలంటే ఆఫీసులో ఎలా అడగాలో చెప్తాను."],
+["Code switching","Weekend batch ఉంటుందా?","శని, ఆదివారాల్లో క్లాసులు కావాలా అండి?"],
+["Playful opening","హలో, నువ్వు కూడా టీ బ్రేక్ తీసుకుంటావా?","నేను మధు, AI అసిస్టెంట్‌ని. నాకు టీ అక్కర్లేదండి, మీరొక సిప్ తీసుకునేలోపు నేను రెడీ! ఏం కావాలండి?"],
+["Sarcastic complaint","బలే సర్వీస్ అండి, ఇంకా కాల్ రాలేదు!","ఇంతసేపు ఎదురుచూడాల్సి వచ్చినందుకు సారీ అండి. ఏ విషయం గురించి కాల్ రావాలి?"],
+["Refund","డబ్బులు వెనక్కి రాలేదు.","అది ఇబ్బందే అండి. రిఫండ్ స్థితి ఇక్కడ నాకు కనిపించదు. అకౌంట్స్ టీమ్‌ని సంప్రదించడం మంచిది."],
+["Human assistance","మనిషికి ఇవ్వండి.","సరేనండి. ఇక్కడి నుంచి నేరుగా కాల్ కలపలేను. మా టీమ్‌ని ఎలా సంప్రదించాలో చెప్పనా?"],
+["Hindi follow-up","जावा की फीस कितनी होगी?","जावा कोर्स की फीस पच्चीस हज़ार रुपये है।"],
+["English follow-up","Can you guarantee a job?","I can’t promise a job. Would you like to know what placement support is available?"]
+];
+const main=document.querySelector("main"), statusLine=document.querySelector("output");
+function add(parent,tag,text){const item=document.createElement(tag);item.textContent=text;parent.append(item);return item}
+cases.forEach(([topic,question,answer],i)=>{
+ const row=add(main,"article","");
+ add(row,"strong",(i+1)+" / "+topic);
+ for(const text of [question,answer])add(row,"blockquote",text).lang=i===10?"hi":i===11?"en":"te";
+ const rating=add(add(row,"label","Naturalness  "),"select","");
+ ["Skip","1","2","3","4","5"].forEach(v=>add(rating,"option",v));
+ const note=add(add(row,"label","Region and suggested wording (optional)"),"textarea","");
+ note.maxLength=500;
+});
+function reviews(){return Array.from(main.children,(row,i)=>({example:i+1,topic:cases[i][0],rating:row.querySelector("select").selectedIndex||null,note:row.querySelector("textarea").value}))}
+function update(){statusLine.textContent=reviews().filter(item=>item.rating).length+" of "+cases.length+" rated"}
+main.addEventListener("change",update);update();
+document.querySelector("button").onclick=()=>{
+ const link=document.createElement("a");
+ link.href=URL.createObjectURL(new Blob([JSON.stringify(reviews(),null,2)],{type:"application/json"}));
+ link.download="madhu-day86-review.json";link.click();setTimeout(()=>URL.revokeObjectURL(link.href),3000);
+};
+</script>
+</html>

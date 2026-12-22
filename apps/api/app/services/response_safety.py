@@ -954,6 +954,78 @@ def evaluate_response_safety(
 # --------------------------------------------------
 
 
+# This generation path has no transaction receipt or authority to promise jobs.
+UNVERIFIED_CLAIM = re.compile(
+    r"\b(?:i|we)(?:['’]ve| have)? (?:transferred (?:you|your call)|issued your refund|"
+    r"booked your appointment|guarantee (?:you )?a job)\b"
+    r"|\byour (?:refund|appointment|booking|call) (?:is|has been) "
+    r"(?:issued|processed|confirmed|booked|transferred)\b"
+    r"|(?:బదిలీ|రిఫండ్) చేశాను|ఉద్యోగం గ్యారంటీ(?! లేదు| కాదు)"
+    r"|कॉल ट्रांसफर कर दी गई|रिफंड हो गया|नौकरी की गारंटी है"
+)
+
+PRICE_NUMBER = re.compile(r"(?<!\d)\d+(?:,\d+)*(?:\.\d+)?")
+PRICE_PREFIX = re.compile(
+    r"(?:₹|\b(?:rs\b\.?|inr\b|rupees\b)|(?:\bfees?|ఫీజు|फीस)(?: is)?\s*[:=]?)\s*$"
+)
+PRICE_SUFFIX = re.compile(r"\s*(?:rupees\b|రూపాయలు|रुपये)")
+
+
+def fee_amounts(text: str, *, include_unmarked: bool = False) -> set[str]:
+    """Compare explicit prices and catch bare figures in generated fee answers."""
+    text = normalize_text(text)
+    amounts = set()
+    for match in PRICE_NUMBER.finditer(text):
+        whole, _, fraction = match.group().replace(",", "").partition(".")
+        if (
+            PRICE_PREFIX.search(text, max(0, match.start() - 24), match.start())
+            or PRICE_SUFFIX.match(text, match.end())
+            or (include_unmarked and len(whole) >= 3)
+        ):
+            amounts.add(whole + "." + fraction.rstrip("0"))
+    return amounts
+
+
+PARTIAL_PRICE = re.compile(
+    r"\b(?:deposit|discount|installments?|instalments?|advance|registration|monthly|emi)\b"
+    r"|డిపాజిట్|వాయిదా|తగ్గింపు|అడ్వాన్స్|డిస్కౌంట్|किस्त|छूट|जमा|एडवांस"
+)
+PRICE_SCALE = re.compile(
+    r"\b(?:hundreds?|thousands?|lakhs?|crores?|million)\b|వంద|వేలు|వేల|లక్ష|కోటి"
+    r"|सौ|हजार|हज़ार|लाख|करोड़|\d\s*[km]\b"
+)
+FEE_LABEL = re.compile(r"\bfees?\b|ఫీజు|ఫీస్|फीस")
+
+
+def supported_fee_totals(content: str) -> set[str]:
+    """Exclude mixed or partial price statements from total fee evidence."""
+    totals = set()
+    for clause in re.split(r"[;।\n]|(?<!\brs)\.(?=\s|$)|,(?!\d)", content.casefold()):
+        clause = normalize_text(clause)
+        if not FEE_LABEL.search(clause) or PARTIAL_PRICE.search(clause) or PRICE_SCALE.search(clause):
+            continue
+        amounts = fee_amounts(clause)
+        if len(amounts) == 1:
+            totals.update(amounts)
+    return totals
+
+
+def unsupported_fee_reply(text: str, knowledge: Sequence[KnowledgeRetrievalResult]) -> bool:
+    # Do not guess values for scaled or written-out prices.
+    if PRICE_SCALE.search(text):
+        return True
+    figures = fee_amounts(text, include_unmarked=True)
+    if not figures:
+        return bool(re.search(r"\brupees?\b|రూపాయ|रुपय", text))
+    if PARTIAL_PRICE.search(text):
+        return True
+    totals = {
+        amount for entry in knowledge
+        for amount in supported_fee_totals(entry.content)
+    }
+    return len(totals) != 1 or figures != totals
+
+
 def evaluate_generated_response(
     response: LLMResponse,
     *,
@@ -961,6 +1033,8 @@ def evaluate_generated_response(
     intent_detection: Optional[
         IntentDetectionResponse
     ] = None,
+    context_resolution: Optional[ConversationContextResolution] = None,
+    knowledge_results: Sequence[KnowledgeRetrievalResult] = (),
     preferred_language: str = "en",
 ) -> SafetyDecision:
 
@@ -991,6 +1065,16 @@ def evaluate_generated_response(
             "response_validation",
             language,
         )
+
+    text = normalize_text(response.content).replace("\u200c", "").replace("\u200d", "")
+    if UNVERIFIED_CLAIM.search(text):
+        return block_generation("response_validation", language)
+
+    if (context_resolution and context_resolution.resolved_subject
+            and context_resolution.requested_attribute == "fee"):
+        # Only the subject-filtered evidence supplied to this request counts.
+        if unsupported_fee_reply(text, knowledge_results):
+            return block_generation("response_validation", language)
 
     return allow_generation(
         "response_checks_passed"

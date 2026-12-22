@@ -342,6 +342,68 @@ def normalize_context_text(
 # --------------------------------------------------
 
 
+# Only complete questions may carry an earlier course across languages.
+LOCAL_ENQUIRIES: Dict[str, ContextAttribute] = {
+    "ఫీజు ఎంతండీ": "fee",
+    "ఫీజు ఎంత అవుతుందండి": "fee",
+    "ఫీజెంత": "fee",
+    "ఫీజు ఎంతైతది": "fee",
+    "ఫీజు ఎంతుంటది": "fee",
+    "ఫీజు ఎంత పడతాది": "fee",
+    "ఫీజు ఎంత పడుతుంది": "fee",
+    "ఫీజు ఎంత అవుతాది": "fee",
+    "ఫీజు ఎంతో చెప్తారా": "fee",
+    "ఫీజు ఎంతవుతుందో చెప్పగలరా": "fee",
+    "ఫీస్ ఎంత": "fee",
+    "fees entha andi": "fee",
+    "fee entha": "fee",
+    "ఎన్ని నెలల కోర్సు": "duration",
+    "ఎన్ని నెలలుంటది": "duration",
+    "ఎన్ని నెలలు పడుతుంది": "duration",
+    "ఎన్ని నెలలండి": "duration",
+    "కొత్త బ్యాచ్ ఎప్పుడండి": "schedule",
+    "బ్యాచ్ ఎప్పుడు మొదలవుతుంది": "schedule",
+    "నెక్స్ట్ బ్యాచ్ ఎప్పుడు": "schedule",
+    "batch eppudu": "schedule",
+    "बैच कब शुरू होगा": "schedule",
+    "फीस कितनी होगी": "fee",
+    "కోర్సు ఫీజు ఎంత": "fee",
+    "कोर्स की फीस कितनी है": "fee",
+    "గురించి అడుగుతున్నాను": "general",
+    "గురించి అడుగుతున్నా": "general",
+    "గురించి చెప్పండి": "general",
+    "के बारे में पूछ रहा हूँ": "general",
+    "के बारे में पूछ रही हूँ": "general",
+    "ఫీజు ఎంత": "fee",
+    "ఫీజు ఎంతండి": "fee",
+    "ఫీజు ఎంత ఉంటుంది": "fee",
+    "అవును, ఫీజు ఎంత": "fee",
+    "fees entha": "fee",
+    "फीस कितनी है": "fee",
+    "की फीस कितनी है": "fee",
+    "fees kitni hai": "fee",
+    "ఎన్ని నెలలు": "duration",
+    "कितने महीने का है": "duration",
+    "తర్వాతి బ్యాచ్ ఎప్పుడు": "schedule",
+    "अगला बैच कब है": "schedule",
+    "కోర్సు గురించి చెప్పండి": "general",
+    "course గురించి తెలుసుకోవాలి": "general",
+    "के बारे में बताइए": "general",
+}
+
+
+def localized_attribute(text: str) -> Optional[ContextAttribute]:
+    return LOCAL_ENQUIRIES.get(text.rstrip("?.!।").strip())
+
+
+def localized_subject_attribute(text: str, subject: str) -> Optional[ContextAttribute]:
+    prefix = normalize_context_text(subject) + " "
+    text = text.removeprefix("నేను ")
+    if text.startswith(prefix):
+        return localized_attribute(text[len(prefix):])
+    return None
+
+
 def detect_requested_attributes(
     message: str,
 ) -> Tuple[ContextAttribute, ...]:
@@ -356,6 +418,10 @@ def detect_requested_attributes(
 
     if not normalized:
         return ()
+
+    local = localized_attribute(normalized)
+    if local:
+        return (local,)
 
     detected: List[ContextAttribute] = []
 
@@ -404,6 +470,9 @@ def has_follow_up_signal(
 ) -> bool:
 
     normalized = normalize_context_text(message)
+
+    if localized_attribute(normalized) in ("fee", "duration", "schedule"):
+        return True
 
     return any(
         re.search(pattern, normalized)
@@ -622,6 +691,11 @@ CONTEXT_INSTRUCTION_PATTERN = re.compile(
 )
 
 
+LOCAL_CORRECTION_PATTERN = re.compile(
+    r"^(.+?)\s+(?:కాదు|కాదండి|नहीं)(?:\s*[,;]\s*|\s+)(.+)$"
+)
+
+
 SUBJECT_CORRECTION_PATTERN = re.compile(
     r"^(?:not|anything but)\s+(.+?)"
     r"\s*[,;]\s*"
@@ -629,6 +703,11 @@ SUBJECT_CORRECTION_PATTERN = re.compile(
     r"(.+)$",
     re.IGNORECASE,
 )
+
+
+def match_subject_correction(text: str):
+    return (SUBJECT_CORRECTION_PATTERN.fullmatch(text)
+            or LOCAL_CORRECTION_PATTERN.fullmatch(text))
 
 
 SUBJECT_NEGATION_PATTERN = re.compile(
@@ -1009,7 +1088,7 @@ def select_safe_subjects(
     # Example:
     # Not Python, I want Java
 
-    correction = SUBJECT_CORRECTION_PATTERN.fullmatch(
+    correction = match_subject_correction(
         normalized
     )
 
@@ -1034,19 +1113,29 @@ def select_safe_subjects(
             for subject in rejected
         }
 
+        valid_replacement = False
+        if len(replacement) == 1:
+            if localized_subject_attribute(replacement_text, replacement[0]):
+                valid_replacement = True
+            elif correction.re is LOCAL_CORRECTION_PATTERN:
+                valid_replacement = (
+                    replacement_text.rstrip("?.!।").strip()
+                    == normalize_context_text(replacement[0])
+                )
+            else:
+                valid_replacement = not has_unrecognized_subject_residual(
+                    replacement_text, replacement,
+                )
+
         if (
             len(rejected) == 1
             and normalize_context_text(rejected_text)
             == normalize_context_text(rejected[0])
-            and len(replacement) == 1
+            and valid_replacement
             and normalize_context_text(replacement[0])
             not in rejected_names
             and not SUBJECT_NEGATION_PATTERN.search(
                 replacement_text
-            )
-            and not has_unrecognized_subject_residual(
-                replacement_text,
-                replacement,
             )
         ):
 
@@ -1060,6 +1149,9 @@ def select_safe_subjects(
             requires_clarification=True,
             reason="unresolved_subject_correction",
         )
+
+    if len(mentioned) == 1 and localized_subject_attribute(normalized, mentioned[0]):
+        return SafeSubjectSelection(subjects=mentioned, reason="localized_enquiry")
 
     # Do not treat rejected subjects as selections.
 
@@ -1126,7 +1218,7 @@ def detect_subject_aware_attributes(
 
     if selection.reason == "explicit_subject_correction":
 
-        correction = SUBJECT_CORRECTION_PATTERN.fullmatch(
+        correction = match_subject_correction(
             normalized
         )
 
@@ -1134,6 +1226,11 @@ def detect_subject_aware_attributes(
             return ()
 
         normalized = correction.group(2).strip()
+
+    if len(selection.subjects) == 1:
+        local = localized_subject_attribute(normalized, selection.subjects[0])
+        if local:
+            return (local,)
 
     numeric_enquiry = (
         len(selection.subjects) == 1
@@ -1578,6 +1675,9 @@ def is_historical_continuation(
 
     if not normalized:
         return False
+
+    if localized_attribute(normalized) in ("fee", "duration", "schedule"):
+        return True
 
     return any(
         re.fullmatch(pattern, normalized)
@@ -2080,7 +2180,7 @@ def resolve_conversation_context(
         )
 
         retrieval_query = original_message.strip()
-        if selection.reason == "explicit_subject_correction":
+        if selection.reason in ("explicit_subject_correction", "localized_enquiry"):
 
             retrieval_query = build_context_retrieval_query(
                 current_subject,

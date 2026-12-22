@@ -43,6 +43,8 @@ INTENT_KEYWORDS: Dict[IntentType, Tuple[str, ...]] = {
     ),
 
     "fee_enquiry": (
+        "ఫీజెంత",
+        "ఫీస్",
         "fee",
         "fees",
         "course fee",
@@ -222,6 +224,14 @@ INTENT_KEYWORDS: Dict[IntentType, Tuple[str, ...]] = {
     ),
 
     "complaint": (
+        "ఇంకా కాల్ రాలేదు",
+        "డబ్బులు వెనక్కి రాలేదు",
+        "రెండుసార్లు డబ్బులు కట్ అయ్యాయి",
+        "अभी तक कॉल नहीं आया",
+        "charged twice",
+        "no one called me back",
+        "సర్వీస్ బాగోలేదు",
+        "पैसे नहीं मिले",
         "complaint",
         "complain",
         "unhappy",
@@ -245,6 +255,10 @@ INTENT_KEYWORDS: Dict[IntentType, Tuple[str, ...]] = {
     ),
 
     "human_escalation": (
+        "need a human",
+        "speak to a person",
+        "మేనేజర్తో మాట్లాడాలి",
+        "మనిషికి ఇవ్వండి",
         "human agent",
         "real person",
         "talk to a human",
@@ -870,7 +884,7 @@ def is_keyword_negated(
     keyword: str,
 ) -> bool:
     """
-    Detect nearby English negation.
+    Detect negation and exclude non-request uses of handoff phrases.
 
     A keyword is considered negated only when
     every occurrence has nearby negation evidence.
@@ -900,6 +914,17 @@ def is_keyword_negated(
             != keyword_tokens
         ):
             continue
+
+        end = index + keyword_length
+        if keyword in INTENT_KEYWORDS["human_escalation"]:
+            suffix = text_tokens[end:end + 2]
+            if (
+                " ".join(suffix) in ("नहीं करनी", "नहीं करना", "అనుకోవడం లేదు")
+                or (keyword == "need a human" and suffix
+                    and suffix[0] in ("resource", "resources"))
+            ):
+                occurrences.append(True)
+                continue
 
         prefix = text_tokens[
             max(0, index - NEGATION_WINDOW):index

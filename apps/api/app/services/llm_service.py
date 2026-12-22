@@ -186,6 +186,36 @@ class LLMService:
 # --------------------------------------------------
 
 
+# Entire turns only. A laugh, a complaint or an ambiguous joke is not consent.
+PLAYFUL_OPENERS = {
+    "హలో, నువ్వు కూడా టీ బ్రేక్ తీసుకుంటావా": "నాకు టీ అక్కర్లేదండి, మీరొక సిప్ తీసుకునేలోపు నేను రెడీ!",
+    "హలో, చిన్న జోక్ చెప్పు": "నా టీ బ్రేక్ ఎంతసేపో తెలుసా? ఒక్క క్లిక్!",
+    "hello, do you take coffee breaks": "I run on questions. Much cheaper than coffee!",
+    "hello, tell me a joke": "My coffee break lasts exactly one click.",
+    "नमस्ते, तुम भी चाय पीते हो": "मेरी चाय तो आपके सवाल हैं!",
+}
+CASUAL_GREETINGS = {"hi", "hello", "హలో", "నమస్తే", "నమస్కారం", "नमस्ते"}
+
+
+def conversation_style(message: str, history: list[LLMMessage]) -> str:
+    opening = " ".join(message.casefold().split()).rstrip("?.!।")
+    example = PLAYFUL_OPENERS.get(opening)
+    guidance = (
+        "Be transparent as an AI assistant. Match the customer's language and "
+        "everyday phrasing, including Telugu-English switches. Use short, warm "
+        "replies. Never imitate an accent or tease a customer. "
+    )
+    if example and all(
+        turn.content.strip().casefold().rstrip("?.!।") in CASUAL_GREETINGS
+        for turn in history
+    ):
+        return guidance + (
+            "Use at most one playful line about yourself, then offer help. "
+            "Keep all facts literal. Example of tone only: " + example
+        )
+    return guidance + "Skip jokes and sarcasm. Take concerns seriously."
+
+
 def build_intent_advisory_context(
     intent_detection: IntentDetectionResponse,
 ) -> str:
@@ -277,7 +307,7 @@ def build_intent_advisory_context(
             "Respond empathetically and recommend "
             "appropriate human assistance. Do not claim "
             "that a transfer or escalation has already "
-            "been completed."
+            "been completed. Acknowledge the concern briefly. Avoid humor or sarcasm."
         )
 
     if validated.primary_intent.intent == "unknown":
@@ -708,6 +738,9 @@ def build_employee_llm_request(
             + advisory_context
         )
 
+    if intent_detection is not None or enable_context_resolution:
+        system_prompt += "\n\n" + conversation_style(normalized_message, conversation_history)
+
     # --------------------------------------------------
     # FINAL LLM REQUEST
     # --------------------------------------------------
@@ -937,6 +970,8 @@ def generate_employee_response(
     post_generation_decision = (
         evaluate_generated_response(
             response,
+            context_resolution=context_resolution,
+            knowledge_results=retrieved_knowledge,
             user_message=user_message,
             intent_detection=resolved_intent,
             preferred_language=employee.language,
