@@ -19,6 +19,7 @@ from app.schemas.conversation_context import (
 )
 
 from app.services.intent_detection import detect_intent
+from app.services.course_guidance import goal_skill
 
 from app.services.ai_employee_config import (
     build_employee_system_prompt,
@@ -188,6 +189,9 @@ class LLMService:
 
 # Entire turns only. A laugh, a complaint or an ambiguous joke is not consent.
 PLAYFUL_OPENERS = {
+    "హలో, నీకు కూడా హోంవర్క్ ఉంటుందా": "ఉంటుందండి! నా హోంవర్క్ మీ ప్రశ్నని సరిగ్గా అర్థం చేసుకోవడం.",
+    "hello, do you get homework too": "Yes! My homework is figuring out which questions I should ask less often.",
+    "नमस्ते, तुम्हें भी होमवर्क मिलता है": "हाँ, मेरा होमवर्क है सवाल को दोबारा पूछे बिना समझना!",
     "హలో, నువ్వు కూడా టీ బ్రేక్ తీసుకుంటావా": "నాకు టీ అక్కర్లేదండి, మీరొక సిప్ తీసుకునేలోపు నేను రెడీ!",
     "హలో, చిన్న జోక్ చెప్పు": "నా టీ బ్రేక్ ఎంతసేపో తెలుసా? ఒక్క క్లిక్!",
     "hello, do you take coffee breaks": "I run on questions. Much cheaper than coffee!",
@@ -308,6 +312,17 @@ def build_intent_advisory_context(
             "appropriate human assistance. Do not claim "
             "that a transfer or escalation has already "
             "been completed. Acknowledge the concern briefly. Avoid humor or sarcasm."
+        )
+
+    if validated.primary_intent.intent in ("demo_request", "appointment_request"):
+        lines.append(
+            "Ask for only one missing preference. Do not repeat a supplied time or course question. "
+            "Treat preferences as tentative. Only institute staff can confirm a slot."
+        )
+    elif validated.primary_intent.intent == "discount_enquiry":
+        lines.append(
+            "Acknowledge the budget concern without pressure. Never promise a concession "
+            "or turn a payment preference into an agreement."
         )
 
     if validated.primary_intent.intent == "unknown":
@@ -535,6 +550,11 @@ def build_employee_llm_request(
         ] = []
 
         if retrieval_query is not None:
+
+            if context_resolution is not None and context_resolution.resolved_subject is None:
+                skill = goal_skill(normalized_message)
+                if skill:
+                    retrieval_query = skill
 
             knowledge_results = retrieve_knowledge(
                 db,

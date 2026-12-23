@@ -19,6 +19,8 @@ from app.schemas.conversation_context import (
 from app.services.context_grounding import (
     has_resolved_subject_evidence,
 )
+from app.services.course_guidance import customer_guidance
+from app.services.conversation_context import CONTEXT_CLARIFICATION_RESPONSES
 # --------------------------------------------------
 # SAFETY ENGINE CONFIGURATION
 # --------------------------------------------------
@@ -112,6 +114,11 @@ EXTERNAL_TARGET_PATTERN = re.compile(
     r"admission|registration|booking|email|"
     r"payment|call)\b",
     re.IGNORECASE,
+)
+
+LOCAL_ACTION_REQUEST = re.compile(
+    r"(?:డెమో|స్లాట్|అపాయింట్మెంట్)(?: క్లాస్)? (?:బుక్|కన్ఫర్మ్|ఖరారు) (?:చేయండి|చెయ్యండి|చేయగలరా|చేయి)"
+    r"|(?:डेमो|स्लॉट|अपॉइंटमेंट)(?: क्लास)? (?:बुक|कन्फर्म|तय) (?:करें|करो|कर दो|कर दीजिए)"
 )
 
 
@@ -242,20 +249,7 @@ SAFE_RESPONSES = {
 CONTEXT_CLARIFICATION_REASON = "context_clarification"
 
 
-CONTEXT_CLARIFICATION_RESPONSES = {
-    "en": (
-        "Could you please clarify which course "
-        "or service you are asking about?"
-    ),
-    "te": (
-        "దయచేసి మీరు ఏ కోర్సు లేదా సేవ గురించి "
-        "అడుగుతున్నారో తెలియజేయండి."
-    ),
-    "hi": (
-        "कृपया बताएं कि आप किस कोर्स या "
-        "सेवा के बारे में पूछ रहे हैं।"
-    ),
-}
+
 
 
 for language_code, clarification_text in (
@@ -729,7 +723,7 @@ def evaluate_response_safety(
     if (
         EXTERNAL_ACTION_PATTERN.search(normalized)
         and EXTERNAL_TARGET_PATTERN.search(normalized)
-    ):
+    ) or LOCAL_ACTION_REQUEST.search(normalized):
 
         return block_generation(
             "external_action",
@@ -845,6 +839,16 @@ def evaluate_response_safety(
         )
 
     # --------------------------------------------------
+    # REVIEWED CONVERSATION REPLIES
+    # Use the existing deterministic response path only after safety checks.
+    # A resolved subject must retain its normal evidence and price validation.
+    if context_resolution is not None and context_resolution.resolved_subject is None:
+        guidance = customer_guidance(
+            message, language, history or (), knowledge_results if include_knowledge else ()
+        )
+        if guidance is not None:
+            return SafetyDecision(False, "course_guidance", guidance)
+
     # KNOWLEDGE-DISABLED COMPATIBILITY
     # --------------------------------------------------
 
@@ -956,6 +960,14 @@ def evaluate_response_safety(
 
 # This generation path has no transaction receipt or authority to promise jobs.
 UNVERIFIED_CLAIM = re.compile(
+    r"(?<!no )\b(?:demo(?: class)?|slot|trial class) (?:is |has been |was )?(?:now )?(?:booked|confirmed|scheduled|reserved)\b"
+    r"|\b(?:i|we)(?:['’]ve| have)? (?:booked|scheduled|confirmed|reserved) (?:a |the |your )?(?:demo|slot|trial class)\b"
+    r"|(?:డెమో|స్లాట్|అపాయింట్మెంట్)(?: క్లాస్)? (?:బుక్|కన్ఫర్మ్|ఖరారు) (?:చేశా|చేసాం|చేశాం|అయింది|అయ్యింది)"
+    r"|(?:डेमो|स्लॉट|अपॉइंटमेंट)(?: क्लास)? (?:बुक|कन्फर्म|तय) (?:कर दि|हो ग|है)"
+    r"|\b(?:your )?(?:discount|emi|installment plan) (?:is|has been) (?:approved|confirmed|applied)\b"
+    r"|(?:డిస్కౌంట్|రాయితీ|ఈఎంఐ) (?:ఖరారు అయింది|ఇచ్చేశాం|వర్తింపజేశాం)"
+    r"|(?:छूट|डिस्काउंट|ईएमआई) (?:मंजूर हो गई|लागू हो गई)"
+    r"|"
     r"\b(?:i|we)(?:['’]ve| have)? (?:transferred (?:you|your call)|issued your refund|"
     r"booked your appointment|guarantee (?:you )?a job)\b"
     r"|\byour (?:refund|appointment|booking|call) (?:is|has been) "

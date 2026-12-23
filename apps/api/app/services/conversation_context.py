@@ -344,6 +344,18 @@ def normalize_context_text(
 
 # Only complete questions may carry an earlier course across languages.
 LOCAL_ENQUIRIES: Dict[str, ContextAttribute] = {
+    "ఫీజు ఎంత అండి": "fee",
+    "ఫీజు ఎంత అండీ": "fee",
+    "ఫీస్ ఎంతండి": "fee",
+    "కోర్సు ఫీజు ఎంత అండి": "fee",
+    "కోర్సు ఫీజు ఎంతండి": "fee",
+    "కోర్స్ ఫీస్ ఎంతండి": "fee",
+    "కోర్సు ఫీజు ఎంత అండీ": "fee",
+    "కోర్సు ఫీజు ఎంత ఉంటుంది": "fee",
+    "కోర్సు ఎన్ని నెలలండి": "duration",
+    "తర్వాతి బ్యాచ్ ఎప్పుడండి": "schedule",
+    "course fee entha andi": "fee",
+    "कोर्स की फीस कितनी होगी": "fee",
     "ఫీజు ఎంతండీ": "fee",
     "ఫీజు ఎంత అవుతుందండి": "fee",
     "ఫీజెంత": "fee",
@@ -392,8 +404,28 @@ LOCAL_ENQUIRIES: Dict[str, ContextAttribute] = {
 }
 
 
+CONTEXT_CLARIFICATION_RESPONSES = {
+    "en": (
+        "Could you please clarify which course "
+        "or service you are asking about?"
+    ),
+    "te": (
+        "దయచేసి మీరు ఏ కోర్సు లేదా సేవ గురించి "
+        "అడుగుతున్నారో తెలియజేయండి."
+    ),
+    "hi": (
+        "कृपया बताएं कि आप किस कोर्स या "
+        "सेवा के बारे में पूछ रहे हैं।"
+    ),
+}
+
+
 def localized_attribute(text: str) -> Optional[ContextAttribute]:
     return LOCAL_ENQUIRIES.get(text.rstrip("?.!।").strip())
+
+
+# Exact spellings only. The organization still supplies the actual subject.
+_TELUGU_COURSES = {"పైథాన్": "python", "పైథన్": "python", "జావా": "java"}
 
 
 def localized_subject_attribute(text: str, subject: str) -> Optional[ContextAttribute]:
@@ -401,6 +433,9 @@ def localized_subject_attribute(text: str, subject: str) -> Optional[ContextAttr
     text = text.removeprefix("నేను ")
     if text.startswith(prefix):
         return localized_attribute(text[len(prefix):])
+    name, _, question = text.partition(" ")
+    if _TELUGU_COURSES.get(name) == normalize_context_text(subject):
+        return localized_attribute(question)
     return None
 
 
@@ -1079,6 +1114,23 @@ def select_safe_subjects(
         normalized,
         validated_candidates,
     )
+
+    # Limit aliases to a complete, single-course localized enquiry. Do not
+    # reinterpret a native catalog entry, correction or compound course.
+    name, _, question = normalized.partition(" ")
+    target = _TELUGU_COURSES.get(name)
+    if target and (not question or localized_attribute(question) in ("fee", "duration", "schedule")):
+        matches = tuple(
+            candidate for candidate in validated_candidates
+            if normalize_context_text(candidate) == target
+        )
+        if matches and not mentioned:
+            return SafeSubjectSelection(subjects=matches, reason="localized_enquiry")
+        if not mentioned or matches:
+            return SafeSubjectSelection(
+                requires_clarification=True, blocks_history=True,
+                reason="unresolved_localized_subject",
+            )
 
     if not mentioned:
         return SafeSubjectSelection()
@@ -2180,6 +2232,23 @@ def resolve_conversation_context(
         )
 
         retrieval_query = original_message.strip()
+        # A clarification can carry the customer's attribute, never a course
+        # from assistant text. Require the exact adjacent exchange and a
+        # complete catalog name, with no prior established subject.
+        if (
+            previous_subject is None and not current_attributes
+            and len(validated_history) >= 2
+            and validated_history[-2].role == "user"
+            and validated_history[-1].role == "assistant"
+            and validated_history[-1].content in CONTEXT_CLARIFICATION_RESPONSES.values()
+            and _TELUGU_COURSES.get(normalized, normalized) == normalize_context_text(current_subject)
+        ):
+            pending = localized_attribute(normalize_context_text(validated_history[-2].content))
+            if pending in ("fee", "duration", "schedule"):
+                requested_attribute = pending
+                current_attributes = (pending,)
+                subject_only_switch = True
+
         if selection.reason in ("explicit_subject_correction", "localized_enquiry"):
 
             retrieval_query = build_context_retrieval_query(
