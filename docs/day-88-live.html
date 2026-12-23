@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Maya · interruption test</title>
+<style>
+body{max-width:760px;margin:30px auto;padding:0 15px;font:18px/1.6 system-ui;color:#163630;background:#f2f6f4}
+button,select{background:white;border:1px solid #155f57;border-radius:10px;padding:12px;font:inherit;margin:5px}
+button:disabled{opacity:.45}#start{background:#125950;color:white}
+article{background:white;padding:18px;border-radius:16px}output{display:block;font-weight:600}
+</style>
+<h1>మాయ · Live interruption lab</h1>
+<p>Wear headphones. This isolated test sends up to eight seconds of microphone sound per turn to the local recognizer on this laptop. No audio or transcript is saved. Use fictional details only. No bookings, calls or account changes.</p>
+<article>
+<label>Spoken input <select id="lang"><option value="te">తెలుగు</option><option value="hi">हिन्दी</option><option value="en">English</option></select></label>
+<button id="prepare">Prepare voice</button>
+<button id="start">Start microphone</button><button id="stop">End session</button>
+<button id="speak" disabled>Play introduction</button>
+<p id="progress">0 introductions rated</p>
+<output id="status">Microphone off</output>
+<p>Optional preparation uses a synthetic clip before microphone access. Start within 90 seconds. The recognizer unloads after 90 seconds of inactivity.</p>
+<label>Microphone level <meter id="level" min="0" max="100" value="0"></meter></label>
+<p id="span">Check that the meter moves while you speak.</p>
+<p>Stay quiet for one second. Click <strong>Play introduction</strong> for each trial. Start talking as soon as you hear Maya. Rate what happened below, then repeat with the next phrase.</p>
+<ol>
+<li>పైథాన్ కోర్సు ఫీజు ఎంత అండి? — Expect the fictional ₹8,000 price.</li>
+<li>జావా కోర్సు ఫీజు ఎంత అండి? — Expect an offer of help without quoting a price.</li>
+<li>వద్దు — Maya should stop.</li>
+<li>Stay silent — Maya should finish the introduction.</li>
+</ol>
+<p id="response"></p>
+<div><button id="earlier" disabled>Previous</button>
+<strong id="reviewNumber">No introductions yet</strong>
+<button id="later" disabled>Next</button></div>
+<label>What happened during this introduction?
+<select id="observed" disabled>
+<option value="">Unsure / skip</option>
+<option value="correct">I interrupted, Maya stopped and handled it correctly</option>
+<option value="wrong">I interrupted, Maya stopped but got it wrong</option>
+<option value="missed">I interrupted, Maya kept talking</option>
+<option value="false">I stayed silent, Maya stopped early</option>
+<option value="silent">I stayed silent, Maya finished</option>
+</select></label>
+<p>Use Previous and Next to review earlier trials, even after ending the session. Leave uncertain ratings blank. For “వద్దు”, stopping without another reply is correct.</p>
+<button id="download">Save numeric results</button>
+<p id="saved" role="status">Wait for the reply, then end the session before saving.</p>
+</article>
+<p>Audio stops when sustained sound is detected. Noise can trigger this test. The automatic end is five minutes. Stop, Escape and hiding this tab release the microphone.</p>
+<script>/*TURN_CODE*/</script><script>/*LIVE_CODE*/</script></html>

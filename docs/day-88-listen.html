@@ -1,0 +1,90 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; media-src 'self' file:; script-src 'unsafe-inline'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>MADHU · Telugu customer care</title>
+<style>
+*{box-sizing:border-box}
+body{background:#f3f5f0;color:#193834;font:17px/1.55 system-ui;margin:auto;max-width:840px;padding:20px}
+h1{font-size:clamp(26px,4vw,36px);margin:12px 0}
+header{font-weight:650;letter-spacing:.1em;font-size:14px}
+nav{position:sticky;top:0;background:#184b44;color:white;padding:12px;border-radius:16px;display:flex;gap:12px;align-items:center}
+nav button{background:#ffe0b2;color:#4a2910;border:0}output{font-size:15px}
+article{background:white;border:1px solid #d5e2d8;border-radius:16px;margin:18px 0;padding:20px}
+h2{font-size:17px;color:#40635e;margin:0}
+p[lang]{font-size:19px}p.reply{background:#edf5ef;border-radius:10px;padding:12px}
+button,select{color:#184b44;padding:10px 15px;border-radius:10px;font:inherit;border:1px solid #7ba098;background:white;cursor:pointer}
+button:hover{background:#dbefde}button:focus-visible,select:focus-visible{outline:3px solid #df9320}
+section{display:flex;align-items:center;flex-wrap:wrap;gap:8px;margin:12px 0}
+strong{min-width:80px}small{color:#48615b}footer{padding-bottom:48px}
+</style>
+<header>MADHU / DAY 88 / తెలుగు</header>
+<h1>ఏది సహజంగా ఉంది?</h1>
+<p>Compare A and B for each voice. The words stay the same. Listen for clear course names, warmth and natural rhythm. These are offline synthetic samples.</p>
+<nav><button id="stop">Stop · Esc</button><output aria-live="polite">Ready</output></nav>
+<p>To test an interruption, play a reply and press Stop or choose another clip. Stop time measures the browser command. It cannot measure the last sound from the speaker.</p>
+<details><summary>Optional microphone interruption test</summary>
+<p>Use headphones. Click Enable, allow microphone access and stay quiet until Ready. Play a clip, then say “ఒక్క నిమిషం”. Sustained sound can stop the clip, including noise. Sound levels are processed locally. No audio is recorded or uploaded.</p>
+<button id="enable">Enable microphone</button> <button id="disable">Mic off</button>
+<p id="micstate" role="status">Microphone off</p>
+<small>The microphone switches off after detection, after one minute or when the tab is hidden. Stop or Escape turns it off too. The meter measures detection and command time, not acoustic delay.</small></details>
+<main></main>
+<footer><button id="save">Download my choices</button> <span></span><p>Save before closing the tab. No speech or personal information is saved.</p></footer>
+<script>/*PLAYER*/</script>
+<script>/*MIC*/</script>
+<script>
+const cases=/*CASES*/[],run="RUN_ID",votes=[];
+const statusLine=document.querySelector("output"),main=document.querySelector("main");
+let active="";
+const player=createTurnPlayer(()=>new Audio(),(state,ms)=>{
+ mic.playback(state);
+ statusLine.textContent=(state==="stopped"?"":active+" · ")+state+
+   (ms===undefined?"":" · "+ms.toFixed(1)+" ms");
+});
+const mic=createMicTest({
+ openStream:()=>navigator.mediaDevices.getUserMedia({
+  audio:{echoCancellation:true,noiseSuppression:true,autoGainControl:false},video:false
+ }),
+ makeContext:()=>new AudioContext(),frame:fn=>requestAnimationFrame(fn),
+ cancel:id=>cancelAnimationFrame(id),now:()=>performance.now(),
+ stopAudio:()=>player.interrupt(),
+ status:text=>{document.querySelector("#micstate").textContent=text}
+});
+function stop(){player.interrupt();mic.disable()}
+document.querySelector("#enable").onclick=()=>{player.interrupt();mic.enable()};
+document.querySelector("#disable").onclick=()=>mic.disable();
+document.querySelector("#stop").onclick=stop;
+document.addEventListener("keydown",event=>{if(event.key==="Escape")stop()});
+document.addEventListener("visibilitychange",()=>{if(document.hidden)stop()});
+window.addEventListener("pagehide",stop);
+function add(parent,tag,text=""){
+ const el=document.createElement(tag);el.textContent=text;parent.append(el);return el
+}
+function count(){document.querySelector("footer span").textContent=votes.filter(v=>v.choice).length+" / "+votes.length+" reviewed"}
+if(!cases.length)add(main,"p","Open the generated file at tmp/day88/Listen.html.");
+for(const [idx,[topic,caller,reply]] of cases.entries()){
+ const row=add(main,"article");
+ add(row,"h2",(idx+1)+" / "+topic);
+ add(row,"p",caller).lang="te";
+ const response=add(row,"p",reply);response.lang="te";response.className="reply";
+ for(const voice of ["Male","Female"]){
+  const section=add(row,"section"),id=votes.length+1,pick={id,voice,choice:""};
+  votes.push(pick);add(section,"strong",voice);
+  for(const label of ["A","B"]){
+   const button=add(section,"button","▶ "+label);
+   button.onclick=()=>{active=topic+" · "+voice+" "+label;player.play(()=>run+"/"+id+"-"+label+".wav")};
+  }
+  const select=add(section,"select");select.setAttribute("aria-label",topic+" "+voice+" preference");
+  for(const option of ["Skip","A","B","No difference","Both need work"])add(select,"option",option);
+  select.onchange=()=>{pick.choice=select.selectedIndex?select.value:"";count()};
+ }
+}
+count();
+document.querySelector("#save").onclick=()=>{
+ const a=document.createElement("a");
+ a.href=URL.createObjectURL(new Blob([JSON.stringify({run,picks:votes},null,2)],{type:"application/json"}));
+ a.download="madhu-day88-"+run+".json";a.click();setTimeout(()=>URL.revokeObjectURL(a.href),3000);
+};
+</script>
+</html>
