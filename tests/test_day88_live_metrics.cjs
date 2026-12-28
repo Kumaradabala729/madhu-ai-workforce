@@ -17,6 +17,33 @@ function lab(){
     run(source+"\nsession={};capture=1;");
     return {run,downloads,el};
 }
+test("retire a previous course after ambiguous, failed or clipped input",async()=>{
+ for(const mode of ["clipped","error","clarify","complaint","human_escalation","demo_question"]){
+  const {run}=lab();
+  run('history=["Python"];recordStart(0);globalThis.audio=new Int16Array([123])');
+  run('globalThis.fetch=async()=>({ok:'+ (mode!=="error") +',json:async()=>({turn,topic:"Python",route:"'+mode+'"})})');
+  await run("respond(audio,250,"+(mode==="clipped")+")");
+  assert.equal(run("history.length"),0,mode);
+  assert.equal(run("audio[0]"),0);
+ }
+});
+test("a stale answer cannot replace the current course during a barge-in",async()=>{
+ const {run}=lab();
+ run('history=["Python"];recordStart(0);globalThis.fetch=()=>new Promise(resolve=>globalThis.finish=resolve);globalThis.old=respond(new Int16Array(320),150,false)');
+ assert.equal(run("history.length"),0);
+ run('recordStart(200);globalThis.fetch=async()=>({ok:true,json:async()=>({turn,topic:"Java",route:"fee_unavailable"})})');
+ await run("respond(new Int16Array(320),500,false)");
+ await run('finish({ok:true,json:async()=>({turn:1,topic:"Python",route:"python_fee"})});old');
+ assert.equal(run("history.join()"),"Java");
+});
+test("Telugu fee clarification prompts for just the name and clears on the next turn",async()=>{
+ const {run,el}=lab();
+ run('$("lang").value="te";recordStart(10);globalThis.fetch=async()=>({ok:true,json:async()=>({turn,topic:"unknown",route:"clarify",metrics:{clarification:"course_unresolved"}})})');
+ await run("respond(new Int16Array(320),150,false)");
+ assert.match(el.response.textContent,/పైథాన్ కోర్సు లేదా జావా/);
+ run("recordStart(300)");
+ assert.equal(el.response.textContent,"");
+});
 test("repeated downloads share the same page ID and preserve earlier turns",async()=>{
     const {run,downloads,el}=lab();
     run("recordStart(10)");el.download.onclick();

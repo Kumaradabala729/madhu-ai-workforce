@@ -85,6 +85,7 @@ function recordStart(onset){
     row.cancelMs=performance.now()-detected;
     if(interrupted)row.onsetToStopCommandMs=performance.now()-onset;
     session.row=row;
+    $("response").textContent="";
     if(records.length>=200)records.shift();
     records.push(row);
     $("span").textContent="Measuring detected sound…";
@@ -92,16 +93,18 @@ function recordStart(onset){
 }
 async function respond(pcm,endpoint,clipped){
     const row=session.row;
-    if(!row||row.turn!==turn)return;
+    if(!row||row.turn!==turn){pcm?.fill(0);return}
     const previous=history.at(-1)||"unknown";
-    if(previous==="awaiting_fee_course")history=[];
+    // Consume context once. Only a current, successful turn may restore it.
+    // A timeout, cancellation or unrecognized correction must retire old fees.
+    history=[];
     row.endpoint=endpoint;
     const seconds=Math.max(0,endpoint-row.onset)/1000;
     $("span").textContent=(row.interrupted?"During playback":"Outside playback")+
         " · detected span "+seconds.toFixed(2)+" s"+
         (seconds<0.5?" · If you spoke a full sentence, check your microphone level.":"");
     row.endpointDelayMs=performance.now()-endpoint;
-    if(clipped){row.clipped=true;state("Long turn · please repeat more briefly");return}
+    if(clipped){pcm?.fill(0);row.clipped=true;state("Long turn · please repeat more briefly");return}
     const controller=request=new AbortController();
     const start=performance.now();
     const timeout=setTimeout(()=>controller.abort(),15000);
@@ -126,8 +129,12 @@ async function respond(pcm,endpoint,clipped){
         if(info.route==="stop")history=[];
         else if(info.route==="clarify"&&info.metrics?.clarification==="course_unresolved")
             history=["awaiting_fee_course"];
-        else if(info.topic!=="unknown")history=[info.topic];
-        $("response").textContent="Local route · "+info.route;
+        else if(["python","python_fee","fee_unavailable","ack"].includes(info.route)
+                && ["Python","Java","Data Analytics"].includes(info.topic))history=[info.topic];
+        $("response").textContent=info.route==="clarify" &&
+            info.metrics?.clarification==="course_unresolved" && $("lang").value==="te"
+            ? "ఏ కోర్సు ఫీజు కావాలండి? ఉదాహరణకు పైథాన్ కోర్సు లేదా జావా అని చెప్పండి."
+            : "Local route · "+info.route;
         if(info.clip)play(info.clip,row);
         else state("Listening · no action taken");
     }catch{

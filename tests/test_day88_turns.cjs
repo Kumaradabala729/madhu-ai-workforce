@@ -13,6 +13,27 @@ function fixture(){
  send(50);
  return {send,starts,ends,floors,detector};
 }
+test("quiet interrupted onset tolerates one soft syllable dip, not a silent gap",()=>{
+ for (const [dip,count] of [[.002,1],[0,0],[.001,0]]){
+  const s=fixture();s.send(15);
+  for(const level of [.003,.005,.003,dip,.005,.003,.005])s.send(1,level);
+  s.send(25);
+  assert.equal(s.starts.length,count);
+  assert.equal(s.ends.length,count);
+  if(count)assert.equal(s.starts[0],1300);
+ }
+});
+test("continuous 20 minute calibrated background session with 200 interruptions",()=>{
+ const s=fixture();
+ for(let i=0;i<200;i++){
+  s.send(100,.0007);s.send(2,.02);s.send(30,.0008);
+  for(let n=0;n<7;n++)s.send(1,n===3?.002:n%2?.005:.003);
+  s.send(22,.015);s.send(139,.0008);
+  assert.equal(s.starts.length,i+1);
+  assert.equal(s.ends.length,i+1);
+  assert.equal(s.ends[i][2],false);
+ }
+});
 test("full pre-roll retained, endpoint includes bounded quiet tail",()=>{
  const s=fixture();s.send(15);s.send(6,.04);s.send(21);
  assert.equal(s.ends.length,0);s.send(1);

@@ -30,19 +30,48 @@ _DIRECT_FEE = re.compile(
 )
 
 
+def telugu_fee_recovery(text, language):
+    """Unknown names can trigger a question, never a price or a fuzzy match."""
+    if language != "te":
+        return None
+    spoken = " ".join(text.casefold().strip(" .!?।").split())
+    if re.fullmatch(
+        r"[\u0c00-\u0c7fa-z]{1,32} కాదు (?:జావా|java) (?:కోర్సు )?"
+        r"(?:ఫీజు|ఫీస్) ఎంత(?: అండి|ండి)?", spoken
+    ):
+        return "fee_unavailable", "te-fee-unavailable", "Java"
+    if re.fullmatch(
+        r"[\u0c00-\u0c7fa-z]{1,32} (?:కోర్సు |కోర్స్ |కోస్ |course )?"
+        r"(?:ఫీజు|ఫీస్|ఫీసు) ఎంత(?: అండి|ండి| అండీ|ండీ)?", spoken
+    ) and not _DIRECT_FEE.fullmatch(spoken):
+        return "clarify", "te-fees", "unknown"
+    return None
+
+
 def trim_detector_padding(pcm):
-    """Bound trimming to the detector margins, preserving a 10/20 ms cushion."""
+    """Remove only detector margins. Preserve extra context in steady noise."""
     if len(pcm) < 8000 or len(pcm) > LIMIT or len(pcm) % 2:
         return pcm
     samples = array("h", pcm)
     if sys.byteorder != "little":
         samples.byteswap()
     start, end = 0, len(samples)
-    while start < min(3520, len(samples)) and abs(samples[start]) <= 32:
+    # Only estimate noise when both 40 ms edges show comparable low-level
+    # oscillation. Never raise the cutoff on one-sided noise or quiet speech.
+    edges = (samples[:640], samples[-640:])
+    peaks = [max(map(abs, edge)) for edge in edges]
+    steady = (
+        min(peaks) > 32 and max(peaks) <= 100 and min(peaks) >= .85*max(peaks)
+        and all(sum((x < 0) != (y < 0) for x, y in zip(edge, edge[1:])) > 150
+                for edge in edges)
+    )
+    cutoff = round(1.2 * max(peaks)) if steady else 32
+    while start < min(3520, len(samples)) and abs(samples[start]) <= cutoff:
         start += 1
-    while end > max(start, len(samples)-9600) and abs(samples[end-1]) <= 32:
+    while end > max(start, len(samples)-9600) and abs(samples[end-1]) <= cutoff:
         end -= 1
-    start, end = max(0, start-160), min(len(samples), end+320)
+    cushion = 320 if steady else 160
+    start, end = max(0, start-cushion), min(len(samples), end+2*cushion)
     if end-start < 4000:
         return pcm
     return pcm[2*start:2*end]
@@ -161,7 +190,12 @@ def recognize_turns(pipe):
             history = [] if previous=="unknown" else [LLMMessage(role="user",content=previous+" course")]
             resolved = resolve_conversation_context(normalized,history=history,candidates=TOPICS[1:])
             topic = resolved.resolved_subject or "unknown"
-            action, clip = route(text,intent,lang,topic)
+            recovery = telugu_fee_recovery(text, lang)
+            if recovery and intent not in ("human_escalation", "complaint"):
+                action, clip, topic = recovery
+                intent = "fee_enquiry"
+            else:
+                action, clip = route(text,intent,lang,topic)
             if action == "ack":
                 topic = previous
             if action == "stop":

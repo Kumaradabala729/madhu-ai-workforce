@@ -35,18 +35,24 @@ function segmenter(onStart, onEnd, onNoise) {
             history.push(frame);
             if(history.length>lead) history.shift();
             if(rms<=Math.max(.0025, floor*3.1)){
-                onset=0;soft=[];floor=.985*floor+.015*rms;return;
+                // Allow one brief voiced dip, but never bridge silence or
+                // join clicks across a gap. Still require six strong frames.
+                const dip=audible && soft.length>=2 && soft.length<=5 && !soft.includes(0);
+                if(dip)soft.push(0);else soft=[];
+                onset=0;floor=.985*floor+.015*rms;return;
             }
             onset=rms>Math.max(.007,floor*3.1)?onset+1:0;
             soft.push(rms);
-            if(soft.length>6)soft.shift();
+            if(soft.length>7)soft.shift();
             // Require modulation over 120 ms for quiet onsets. A constant
             // hum just above the quiet threshold must not start a turn.
-            const low=Math.min(...soft);
-            const quietStart=soft.length===6 && soft.filter(x=>x>1.4*low && x<10*low).length>=2;
+            const window=soft.slice(-6).includes(0)?soft:soft.slice(-6);
+            const voiced=window.filter(x=>x>0);
+            const low=Math.min(...voiced);
+            const quietStart=voiced.length===6 && voiced.filter(x=>x>1.4*low && x<10*low).length>=2;
             if(onset<4 && !quietStart)return;
             speech=history;history=[];
-            speechFrames=onset>=4?4:6;
+            speechFrames=onset>=4?4:window.length;
             onStart(time-speechFrames*20);
             return;
         }

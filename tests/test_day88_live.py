@@ -123,6 +123,32 @@ def test_other_course_does_not_get_python_fee():
     assert live["normalize_direct_fee"](text, "hi") == text
 
 
+@pytest.mark.parametrize("name", ["పైతాన్", "పైథాంగ్", "అస్పష్టం", "unknown"])
+def test_unclear_fee_requires_course_instead_of_reusing_a_price(name):
+    recovery = live["telugu_fee_recovery"]
+    text = f"{name} కోర్సు ఫీజు ఎంత అండి?"
+    assert recovery(text, "te") == ("clarify", "te-fees", "unknown")
+    assert recovery(text, "hi") is None
+    assert recovery(f"{name} కాదు జావా ఫీజు ఎంత?", "te") == (
+        "fee_unavailable", "te-fee-unavailable", "Java")
+
+
+@pytest.mark.parametrize("text", [
+    "పైథాన్ కోర్సు ఫీజు ఎంత?", "జావా కాదు పైథాన్ ఫీజు ఎంత",
+    "పైథాన్ లేదా జావా ఫీజు ఎంత", "జావా ఫీజు ఎంత వద్దు", "వద్దు",
+])
+def test_recovery_cannot_supply_a_price_or_rewrite_compounds(text):
+    assert live["telugu_fee_recovery"](text, "te") is None
+
+
+def test_stationary_noise_trim_keeps_middle_and_falls_back_on_single_sided_noise():
+    noise = b"\x53\x00\xad\xff"
+    speech = b"\x20\x03"*3000 + noise*3000 + b"\xe0\xfc"*3000
+    trim = live["trim_detector_padding"]
+    assert trim(noise*1500 + speech + noise*4500) == noise*160 + speech + noise*320
+    assert trim(noise*1500 + speech) == noise*1500 + speech
+
+
 @pytest.mark.parametrize("answer,course", [
     ("పైథాన్ కోర్సు", "Python"), ("Python", "Python"),
     ("జావా", "Java"), ("Java course అండి", "Java")
