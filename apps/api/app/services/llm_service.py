@@ -20,6 +20,7 @@ from app.schemas.conversation_context import (
 
 from app.services.intent_detection import detect_intent
 from app.services.course_guidance import goal_skill
+from app.services.spoken_delivery import plan_delivery
 
 from app.services.ai_employee_config import (
     build_employee_system_prompt,
@@ -190,9 +191,11 @@ class LLMService:
 # Entire turns only. A laugh, a complaint or an ambiguous joke is not consent.
 PLAYFUL_OPENERS = {
     "హలో, నీకు కూడా హోంవర్క్ ఉంటుందా": "ఉంటుందండి! నా హోంవర్క్ మీ ప్రశ్నని సరిగ్గా అర్థం చేసుకోవడం.",
+    "హలో, నీకు కూడా సెలవులు ఉంటాయా": "నాకు సెలవు కావాలంటే మీ ప్రశ్నలకీ సెలవు ఇవ్వాలండి!",
+    "హలో, నీకు నిద్ర రాదా": "నేను ఏఐని కదండీ, అలారం పెట్టుకోవాల్సిన పని లేదు!",
     "hello, do you get homework too": "Yes! My homework is figuring out which questions I should ask less often.",
     "नमस्ते, तुम्हें भी होमवर्क मिलता है": "हाँ, मेरा होमवर्क है सवाल को दोबारा पूछे बिना समझना!",
-    "హలో, నువ్వు కూడా టీ బ్రేక్ తీసుకుంటావా": "నాకు టీ అక్కర్లేదండి, మీరొక సిప్ తీసుకునేలోపు నేను రెడీ!",
+    "హలో, నువ్వు కూడా టీ బ్రేక్ తీసుకుంటావా": "టీనా? నాకు ఛార్జింగ్ బ్రేక్ చాలు!",
     "హలో, చిన్న జోక్ చెప్పు": "నా టీ బ్రేక్ ఎంతసేపో తెలుసా? ఒక్క క్లిక్!",
     "hello, do you take coffee breaks": "I run on questions. Much cheaper than coffee!",
     "hello, tell me a joke": "My coffee break lasts exactly one click.",
@@ -209,12 +212,31 @@ def conversation_style(message: str, history: list[LLMMessage]) -> str:
         "everyday phrasing, including Telugu-English switches. Use short, warm "
         "replies. Never imitate an accent or tease a customer. "
     )
+    if any("\u0c00" <= c <= "\u0c7f" for c in opening):
+        guidance += (
+            "Use conversational Telugu. Keep familiar English course names. "
+            "Answer the question first, with one idea per sentence. Use punctuation for pauses. "
+            "Avoid filler sounds, stage directions and repeated honorifics. "
+        )
+    if any(phrase in opening for phrase in (
+        "కాదు", "తప్పు", "మళ్లీ", "అర్థం కాలేదు", "not what i asked", "i meant", "नहीं",
+    )):
+        guidance += (
+            "Acknowledge a correction briefly. Drop the rejected detail. "
+            "If still unclear, ask only for the missing detail. "
+        )
+    if any(phrase in opening for phrase in (
+        "భయంగా", "టెన్షన్", "ఇబ్బంది", "బాధగా", "worried", "upset", "परेशान",
+    )):
+        guidance += "Acknowledge the concern calmly. Avoid sales pressure or promises. "
     if example and all(
         turn.content.strip().casefold().rstrip("?.!।") in CASUAL_GREETINGS
         for turn in history
     ):
         return guidance + (
             "Use at most one playful line about yourself, then offer help. "
+            "Keep it to a single short beat. Let the joke land without explaining it. "
+            "Avoid canned laughter, sarcasm and jokes about prices or personal details. "
             "Keep all facts literal. Example of tone only: " + example
         )
     return guidance + "Skip jokes and sarcasm. Take concerns seriously."
@@ -760,6 +782,12 @@ def build_employee_llm_request(
 
     if intent_detection is not None or enable_context_resolution:
         system_prompt += "\n\n" + conversation_style(normalized_message, conversation_history)
+        delivery = plan_delivery(
+            normalized_message, conversation_history,
+            intent_detection.primary_intent.intent if intent_detection is not None else "",
+            context_resolution.requested_attribute if context_resolution is not None else "",
+        )
+        system_prompt += " " + delivery.guidance()
 
     # --------------------------------------------------
     # FINAL LLM REQUEST

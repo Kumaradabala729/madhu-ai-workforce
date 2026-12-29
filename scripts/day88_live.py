@@ -25,8 +25,9 @@ LIMIT = 16000 * 8 * 2
 _COURSE_NAMES = {"పైథాన్":"Python", "పైథన్":"Python", "python":"Python",
                  "జావా":"Java", "java":"Java"}
 _DIRECT_FEE = re.compile(
-    r"(పైథాన్|పైథన్|python|జావా|java) (?:కోర్సు |కోర్స్ |కోర్సుకు |కోస్ |course )?"
-    r"(?:ఫీజు|ఫీజులు|ఫీస్|ఫీసు|fee|fees) ఎంత(?: అండ[ిీ]|ండ[ిీ])?"
+    r"(పైథాన్|పైథన్|python|జావా|java)(?:కి|కు)?,? (?:కోర్సు |కోర్స్ |కోర్సుకు |కోర్సుకి |కోస్ |course )?"
+    r"(?:(?:ఫీ|ఫీజు|ఫిజు|ఫీజులు|ఫీజ్|ఫీస్|ఫీసు|fee|fees|fee-?ju)(?: ఎంత| చెప్పండి| ఎంత చెప్పండి| ఎంత అవుతుంది)?"
+    r"|ఫీజెంత|ఫీజుఎంత)(?: అండ[ిీ]|ండ[ిీ])?"
 )
 
 
@@ -37,18 +38,18 @@ def telugu_fee_recovery(text, language):
     spoken = " ".join(text.casefold().strip(" .!?।").split())
     if re.fullmatch(
         r"[\u0c00-\u0c7fa-z]{1,32} కాదు (?:జావా|java) (?:కోర్సు )?"
-        r"(?:ఫీజు|ఫీస్) ఎంత(?: అండి|ండి)?", spoken
+        r"(?:(?:ఫీజు|ఫీజ్|ఫీస్) ఎంత|ఫీజెంత)(?: అండి|ండి)?", spoken
     ):
         return "fee_unavailable", "te-fee-unavailable", "Java"
     if re.fullmatch(
         r"[\u0c00-\u0c7fa-z]{1,32} (?:కోర్సు |కోర్స్ |కోస్ |course )?"
-        r"(?:ఫీజు|ఫీస్|ఫీసు) ఎంత(?: అండి|ండి| అండీ|ండీ)?", spoken
+        r"(?:(?:ఫీ|ఫీజు|ఫీజులు|ఫీజ్|ఫీస్|ఫీసు|fee|fees)(?: ఎంత)?|ఫీజెంత)(?: అండి|ండి| అండీ|ండీ)?", spoken
     ) and not _DIRECT_FEE.fullmatch(spoken):
         return "clarify", "te-fees", "unknown"
     return None
 
 
-def trim_detector_padding(pcm):
+def trim_detector_padding(pcm, *, fresh_turn=False):
     """Remove only detector margins. Preserve extra context in steady noise."""
     if len(pcm) < 8000 or len(pcm) > LIMIT or len(pcm) % 2:
         return pcm
@@ -74,7 +75,25 @@ def trim_detector_padding(pcm):
     start, end = max(0, start-cushion), min(len(samples), end+2*cushion)
     if end-start < 4000:
         return pcm
+    # On a fresh noisy turn, replace part of the discarded noise with
+    # 40 ms of quiet per side for the recognizer. Never lengthen the turn.
+    if fresh_turn and steady and min(start, len(samples)-end) >= 640:
+        quiet = bytes(640 * 2)
+        return quiet + pcm[2*start:2*end] + quiet
     return pcm[2*start:2*end]
+
+
+def lab_cues(transcript):
+    """Fixed diagnostic flags only. Never supply transcript text to the browser."""
+    words = set(re.findall(r"[a-z\u0c00-\u0c7f]+", transcript.casefold()))
+    return {
+        "courseCue": bool(words.intersection(_COURSE_NAMES)),
+        "feeCue": bool(words.intersection({
+            "fee", "fees", "feeju", "ఫీ", "ఫీజు", "ఫిజు", "ఫీజులు", "ఫీస్", "ఫీసు", "ఫీజ్",
+            "ఫీజెంత", "ఫీజెంతండి", "ఫీజెంతండీ",
+        })),
+        "stopCue": bool(words.intersection({"వద్దు", "ఆపు", "ఆపండి", "stop", "no"})),
+    }
 
 
 def clarification_reason(intent, topic):
@@ -120,9 +139,50 @@ def route(text, intent, language, topic):
     return "clarify",language+"-clarify"
 
 
-def worker(pipe):
+def kavitha_reply(text, previous, action, clip, topic):
+    """Opt-in Telugu lab. Select only reviewed fictional replies, never actions."""
+    if action in ("stop", "ack", "human_escalation", "complaint"):
+        return action, clip, topic
+    spoken = " ".join(text.casefold().strip(" .!?।").split())
+    # A short change of course is meaningful after a fee discussion. Only
+    # accept a whole Java turn. Never infer Java from a missing course name.
+    if previous in ("Python", "Java", PENDING_FEE) and re.fullmatch(
+        r"(?:(?:next|and|what about|నెక్స్ట్|నెక్స్టు|తర్వాత|తరువాత|అయితే) |మరి ?)?"
+        r"(?:java|జావా)(?:-?(?:కి|కు|లో))?(?: course| కోర్స్| కోర్సు)?"
+        r"(?: అయితే| సంగతి| ఎంత| fee| fees| ఫీజు| ఫీస్| ఫీజెంత)?(?: అండి| అండీ|ండి)?",
+        spoken,
+    ):
+        return "fee_unavailable", "kavitha-repair", "Java"
+    if spoken in {"మీతో ఒక్క నిమిషం మాట్లాడొచ్చా", "వింటున్నారా", "ఒక విషయం చెప్పనా"}:
+        return "listen", "kavitha-listen", "unknown"
+    if spoken in {"నాకు కోడింగ్ కొత్త", "నాకు కోడింగ్ కొత్త అండి", "నాకు coding కొత్త అండి"}:
+        return "beginner", "kavitha-mixed", "unknown"
+    if previous == "Python" and re.fullmatch(
+        r"(?:ఒకేసారి (?:అంత )?కట్టడం కష్టం|వాయిదాల(?:లో|్లో|ో) కట్టొచ్చా)(?: అండి|ండి)?", spoken
+    ):
+        return "installments", "kavitha-empathy", "Python"
+    if action == "fee_unavailable" and topic == "Java":
+        return action, "kavitha-repair", topic
+    if action == "python_fee":
+        correction = re.fullmatch(r"(?:జావా|java) కాదు (.+)", spoken)
+        if correction and previous == "Java" and normalize_direct_fee(
+                correction[1], "te") == "Python course fee":
+            return action, "kavitha-correction", "Python"
+        if topic == "Python" and (spoken == "python course fee" or (
+                previous == "Python" and spoken in {"ఫీజు ఎంత", "ఫీజు ఎంత అండి", "ఫీజెంతండి"})):
+            return action, "kavitha-fee", topic
+        return "clarify", "te-fees", "unknown"
+    return action, clip, topic
+
+
+def worker(pipe, kavitha=False, engine=None):
     try:
-        recognize_turns(pipe)
+        if engine is not None:
+            recognize_turns(pipe, kavitha, engine)
+        elif kavitha:
+            recognize_turns(pipe, True)
+        else:
+            recognize_turns(pipe)
     except SystemExit as exc:
         if exc.code != "Memory guard":
             raise
@@ -135,7 +195,7 @@ def worker(pipe):
         pipe.close()
 
 
-def recognize_turns(pipe):
+def recognize_turns(pipe, kavitha=False, engine=None):
     os.chdir(ROOT)
     sys.path.insert(0,str(ROOT/"tmp/day85/run22"))
     import diagnostics as d
@@ -158,7 +218,8 @@ def recognize_turns(pipe):
             buf = io.BytesIO()
             with wave.open(buf, "wb") as w:
                 w.setparams((1,2,16000,0,"NONE",""))
-                audio = trim_detector_padding(pcm) if lang == "te" else pcm
+                audio = (trim_detector_padding(pcm, fresh_turn=previous == "unknown")
+                         if lang == "te" else pcm)
                 w.writeframes(audio)
             trimmed_ms = (len(pcm)-len(audio)) / 32
             data = buf.getvalue()
@@ -167,6 +228,8 @@ def recognize_turns(pipe):
             if cold:
                 model = loaded = None
                 model, cfg = d.stt(lang)
+                if engine is not None:
+                    model = engine
                 loaded = lang
             meta = d.validate_wav_audio(data, configuration=cfg)
             try:
@@ -178,6 +241,7 @@ def recognize_turns(pipe):
                 pipe.send({"failure": "no_speech"})
                 continue
             d.guard()
+            reply_context = previous
             text = normalize_direct_fee(result.text, lang, previous)
             if previous == PENDING_FEE:
                 previous = "unknown"
@@ -200,9 +264,12 @@ def recognize_turns(pipe):
                 topic = previous
             if action == "stop":
                 topic = "unknown"
+            if kavitha and lang == "te":
+                action, clip, topic = kavitha_reply(text, reply_context, action, clip, topic)
             ended = time.perf_counter()
+            cues = lab_cues(result.text) if kavitha and lang == "te" else {}
             pipe.send(dict(route=action,clip=clip,turn=turn,topic=topic,
-                       metrics=dict(cold=cold,trimmedMs=trimmed_ms,
+                       metrics=dict(**cues,cold=cold,trimmedMs=trimmed_ms,
                                     clarification=clarification_reason(intent,topic) if action=="clarify" else None,
                                     sttMs=1000*(recognized-start),
                                     intentMs=1000*(classified-recognized),
@@ -217,7 +284,9 @@ def recognize_turns(pipe):
 
 
 class Recognizer:
-    def __init__(self):
+    def __init__(self, kavitha=False, engine=None):
+        self.kavitha = kavitha
+        self.engine = engine
         self.child = None
         self.last_used = time.monotonic()
 
@@ -239,7 +308,7 @@ class Recognizer:
         if not self.child or not self.child.is_alive():
             self.close()
             self.pipe, other = multiprocessing.Pipe()
-            self.child = multiprocessing.Process(target=worker,args=(other,),daemon=True)
+            self.child = multiprocessing.Process(target=worker,args=(other,self.kavitha,self.engine),daemon=True)
             self.child.start()
             other.close()
         try:
@@ -257,13 +326,30 @@ class Recognizer:
         return {"failure": failure}
 
 
+def load_course_prompt(path):
+    """Optional local Day 91 example, pinned independently of its metadata."""
+    if not path.exists():
+        return None
+    data = path.read_bytes()
+    if hashlib.sha256(data).hexdigest() != "2b0c7d6bb0f5200688daafcaba99ae5970315f360a7c2b054a8bf47587ec8c95":
+        raise ValueError("Invalid course prompt")
+    return data
+
+
 def resources():
     sys.path.insert(0, str(ROOT / "scripts"))
     try:
         from day88_live_reply import KEY, load_reply
+        import day92_retry
     finally:
         sys.path.pop(0)
     files = {"clip/"+KEY: load_reply()}
+    course_prompt = load_course_prompt(ROOT / "tmp/day91/recovery/prompt.wav")
+    if course_prompt is not None:
+        files["clip/te-course-examples"] = course_prompt
+    retry = day92_retry.load_reply()
+    if retry is not None:
+        files["clip/"+day92_retry.KEY] = retry
     base = LAB / "bench/syspin"
     for lang in (*LANGUAGES,"mix"):
         for line in (base / f"tts-{lang}.jsonl").read_text().splitlines():
@@ -343,6 +429,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         h = self.headers
         if (not self.allowed() or self.path!=self.server.prefix+"turn"
+                or (getattr(self.server,"trial",False) and h.get_all("X-Trial-Consent")!=["saaras-te"])
                 or h.get_all("Origin")!=["http://"+self.server.host]
                 or h.get_all("X-Lab")!=[self.server.prefix.strip("/")]
                 or h.get_all("Content-Type")!=["application/octet-stream"]
@@ -365,10 +452,19 @@ class Handler(BaseHTTPRequestHandler):
             reason = response["failure"]
             if reason == "no_speech":
                 return self.reply(b'{"failure":"no_speech"}', "application/json", 422)
-            if reason not in ("memory_guard", "worker_timeout", "recognition_error"):
+            if reason not in ("memory_guard", "worker_timeout", "recognition_error", "trial_limit"):
                 reason = "worker_error"
             return self.reply(json.dumps({"failure": reason}).encode(), "application/json",
                               504 if reason == "worker_timeout" else 503)
+        if (lang == "te" and topic == PENDING_FEE
+                and response.get("route") == "clarify"
+                and response.get("topic") == "unknown"):
+            reason = response.get("metrics", {}).get("clarification")
+            if reason == "request_unresolved" and "clip/te-repeat-question" in self.server.files:
+                response = dict(response, clip="te-repeat-question")
+            elif reason == "course_unresolved" and "clip/te-course-examples" in self.server.files:
+                # Offer examples only after a second miss. No price or topic is selected.
+                response = dict(response, clip="te-course-examples")
         self.reply(json.dumps(response).encode(),"application/json")
 
 
@@ -379,7 +475,26 @@ class LabServer(HTTPServer):
         print("Local client connection ended",flush=True)
 
 
-def serve():
+def kavitha_resources(folder):
+    pins = {
+        "welcome": (2, "689b1ac15a1ec3cadd9a7f7fade9613c52de91fbd536dcb29ce33f6e2c4ed2ff"),
+        "fee": (1, "47bee1095a2073d3a82b799442aae700e9a423f8f41decc76c6a4b262055ab5c"),
+        "repair": (1, "3a234c533ef1085d438478e978a7e2c9c85493f274a367e195aec840932cf18f"),
+        "empathy": (2, "da5c9897a0e588a2aa53ff5a32e7929168cc64ab57cbdb490142c8840a2fd0b4"),
+        "correction": (2, "ead947102e56b7f49d7e5f9e52f5995075516419397324bcde284584b08adf8c"),
+        "mixed": (2, "9849450e1eb4d97935452041ed8e44f7e8b254dff149e3647b1b85f33b0cfd48"),
+        "listen": (3, "9e5996cdda32a661d08cbb911edb0ef14522c14a1761caf54c96a3cc9902f946"),
+    }
+    clips = {}
+    for name, (batch, digest) in pins.items():
+        data = (folder / f"sarvam{batch}" / f"{name}-kavitha_te_conversation.wav").read_bytes()
+        if hashlib.sha256(data).hexdigest() != digest:
+            raise ValueError("Unverified Kavitha recording")
+        clips["clip/kavitha-" + name] = data
+    return clips
+
+
+def serve(kavitha=False, *, trial=None):
     if not __debug__:
         raise RuntimeError("Assertions required")
     os.chdir(ROOT)
@@ -397,15 +512,22 @@ def serve():
         raise SystemExit("Memory guard")
     with LabServer(("127.0.0.1",0),Handler) as server:
         server.timeout=1
+        server.trial=trial is not None
         server.host="127.0.0.1:"+str(server.server_port)
         server.prefix="/"+secrets.token_hex(24)+"/"
         server.nonce=secrets.token_hex(16)
         page=(ROOT/"docs/day-88-live.html").read_text("utf8")
+        server.files=resources()
+        if kavitha:
+            server.files.update(kavitha_resources(ROOT / "tmp/voice-study"))
+            server.files["clip/te-welcome-100"] = server.files["clip/kavitha-welcome"]
+            page = page.replace('id="kavitha" hidden', 'id="kavitha"')
         for mark,file in [("TURN_CODE","day88_turns.js"),("LIVE_CODE","day88_live.js")]:
             page=page.replace("/*"+mark+"*/",(ROOT/"scripts"/file).read_text("utf8"))
+        if trial is not None:
+            page=trial.disclose(page)
         server.page=page.replace("<script>",'<script nonce="'+server.nonce+'">').encode()
-        server.files=resources()
-        server.recognize=Recognizer()
+        server.recognize=Recognizer(kavitha) if trial is None else trial
         try:
             os.startfile("http://"+server.host+server.prefix)
             end=time.monotonic()+900
@@ -417,4 +539,4 @@ def serve():
 
 
 if __name__=="__main__":
-    serve()
+    serve(kavitha=sys.argv[1:] == ["--kavitha"])

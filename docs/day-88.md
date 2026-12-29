@@ -1,5 +1,132 @@
 # Day 88 — Maya voice and interruption study
 
+## Offline routing replay and speech comparison · 29 December 2026
+
+The lab compared local Telugu IndicConformer int8 with Saaras v4 (te-IN, codemix)
+on the same 37 synthetic WAVs (55.81 seconds, 16 kHz mono). Only fictional
+test clips went to Saaras. The live lab remains offline. No microphone audio
+was sent. The original scripts produced 37/37 expected routes.
+
+| Recognizer | Original routes correct | After wording changes | Python fee | Java unavailable | Median warm recognition |
+| --- | --- | --- | --- | --- | --- |
+| Local | 21/37 | 22/37 | 6/12 | 8/17 | 74 ms |
+| Saaras | 29/37 | 33/37 | 10/12 | 15/17 | 413 ms |
+
+The last two route columns use the revised lab grammar. Both recognizers
+preserved all six clarification cases and both stops. Every remaining miss
+asked for clarification. No Java case received the Python price. In 29
+single-course scripts, recognizable course names survived in 18 local and
+28 Saaras transcripts, counting whole English and Telugu aliases including
+జావాకి, జావాకు and మరిజావా. This measures course names only.
+
+The lab now accepts spelling and punctuation such as “Python fee-ju”,
+“పైథాన్ ఫిజు ఎంత”, “Java, feeju” and “Java-కి ఎంత అండి” in bounded
+requests. These changes were tuned on these clips and replayed from saved
+transcripts. Confirm on fresh speech before selecting a provider. Medians
+exclude the first request and include network time for Saaras. This bypassed
+microphone capture, endpoint detection and playback, so live interruptions
+and end-to-end latency remain unverified by this comparison.
+
+## Kavitha conversation test · 29 December 2026
+
+### First live session
+
+Four cumulative exports covered seven distinct turns. Six began during playback. Five selected generic clarification in the original lab voice, one selected the unavailable-fee reply in Kavitha and one selected stop. No Python price was selected. All five clarifications carried request_unresolved, so none entered the course-specific retry path. The median onset-to-stop-command interval was 82.8 ms across six interruptions. Median speech-end to browser playback was 769.4 ms across six spoken replies. These measure browser events only. The exports contained no per-turn ratings, introduction labels or transcripts. Do not treat the clarification count as an error rate. Check the intended requests before changing routing.
+
+The listener confirmed that the first two turns both requested the Python fee, and that silence after the stop request was correct. The follow-up after the unavailable-fee response remains unknown. These observations confirm two misses and one correct stop. They cannot establish the exact recognizer output.
+
+### Short fee questions
+
+The local Telugu worker now accepts complete short course-and-fee phrases without requiring ఎంత. The entire phrase must match a reviewed course name and fee wording to supply a price. Unknown names can trigger a clarification. Never substitute a previous Python price for an unrecognized course.
+
+A locally generated పైథాన్ ఫీజు reached the recognizer as పైథన్ ఫీజు in both clean and deterministic noise conditions. The old lab asked for the course twice. The corrected lab selected the Python fee on both replays. This is one reproducible failure mode. The actual microphone attempts contained no stored transcript. In the same 14 synthetic checks, two stop and two unknown-course controls behaved as intended. Eight attempts still required clarification across the other short forms, including English speech in Telugu recognition mode and a misheard Java name.
+
+A muted Edge trial replayed the same short synthetic Python question twice during playback. Both selected the Kavitha fee reply, with browser playback events at 679 and 675 ms after speech ended. The next unknown course prompted clarification at 684 ms. This does not establish microphone accuracy. The Python regression passed 9,090 tests in each environment with one warning per run. The isolated database stopped.
+
+### Second live session and recognition checks
+
+Two cumulative snapshots contained nine distinct turns. Eight asked for clarification, including two unresolved course names and six unresolved requests. The listener confirmed that the first question was about Python and the second about Java. Maya missed Python and selected the unavailable-fee clip for Java. No Python price or stop was selected. One turn overlapped playback. Median speech-end to browser playback was 786.4 ms. No transcript or reply rating was available.
+
+The optional Telugu Kavitha lab now records three boolean indicators before normalization, courseCue, feeCue and stopCue. These check exact words and cannot identify the specific course or establish intent. They do not influence the reply. A muted browser export confirmed all three flags on each of two short Python questions and an unknown course. Both Python turns matched course and fee words. Only the fee word matched for the unknown course. The focused suites passed 113 tests in each Python environment and 46 JavaScript tests.
+
+### Third live session
+
+The two exports contained 13 distinct detected turns across two microphone starts. Seven appeared identically in both snapshots. Ten turns led to clarification, one selected the Python price, one stopped and one returned no speech. The median speech-end to browser playback was 726.5 ms for 11 replies. Four detections overlapped playback with a median 86.7 ms to the stop command. These are software timings. No reply ratings were saved.
+
+The first capture had no exact course-name matches. In the second capture, turn 12 matched both course and fee cues and selected the Python price. Turn 13 matched a fee word only. Turn 14 matched neither cue and the lab retired the pending fee question. Turn 15 matched a course word without a fee word. The lab no longer had a pending fee question, so a bare course name could not supply a price. The boolean cues cannot establish the speaker's intent or identify the missing words. Preserve the one-turn safety boundary.
+
+The listener confirmed that Python was answered clearly at ₹8,000. The next request was for Java. The lab missed that change of course and played the other voice during clarification. The cue flags cannot recover the exact words spoken.
+
+### Java follow-ups and voice continuity
+
+The optional Telugu Kavitha lab accepts explicit short Java turns such as “మరి జావా?” or “next Java” after a known course or during a pending course clarification. The response says that Java pricing is unavailable. An unknown name still needs clarification. A course change cannot inherit the Python price.
+
+All Telugu clarification and manual choice playback in this mode now uses local Kavitha audio. For requests without a dedicated clip, she says “చెప్పండి, వింటున్నా” and the page shows the specific message. The export marks substituted prompts with spokenFallback. The original lab and other languages retain their own voices. No new synthesis purchase or uploaded microphone data.
+
+Across eight synthetic Java follow-up checks, five selected the unavailable-fee reply. Both “మరి జావా?” and “next Java” worked clean and with deterministic noise. Both one-word attempts and one noisy suffixed phrase were misrecognized. Both unknown-course controls asked for clarification and both stop controls stopped. Physical microphone verification remains open.
+
+After a preparation timeout during regression, a muted Edge rerun completed all four interruptions with Kavitha clips. Python fee, unavailable Java fee, unknown course clarification and a Java retry started playback 687, 683, 681 and 671 ms after speech ended. Regression passed 9,114 tests in each Python environment with one warning each and 48 browser-script tests. The isolated database shut down.
+
+### Repeated clarification after the Python question
+
+In the next eight detected turns, six responses substituted the same listening clip. Four of those had a fee word without a known course. The listener reported hearing the listening phrase instead of a Python answer. Exact wording remains unknown.
+
+The Kavitha lab now plays that clarification once and waits with a visible question on repeated misses. Fee cues and unsuccessful pending-course replies can expose optional manual choices without restoring a stale topic. A tap never counts as successful speech recognition. New speech, cancellation and language changes invalidate old buttons. The lab also accepts explicit forms such as “పైథాన్ ఫీజు చెప్పండి”. A fee word alone cannot select Python.
+
+Two simulated unclear questions in muted Edge produced one listening clip and one visual question. Selecting Python played the price separately. A subsequent clear spoken request returned the Python fee. The focused suite passed 135 tests per Python environment and 50 JavaScript tests. Live recognition of the listener's original request remains unverified.
+
+### Nine-turn microphone review
+
+The first turn selected and completed Python fee playback from speech. Turn five played the unavailable-fee response. Seven turns requested clarification. Two played the listening clip and five used text only. No manual selections, interruptions or ratings were recorded. Median speech end to browser playback was 812 ms across four spoken replies.
+
+The previous interface hid both course buttons on all seven clarifications. In Kavitha Telugu mode a course-only cue or repeated clarification can now show the optional manual choices. This supplies no topic to the recognizer. Replaying the nine exported response categories and cue flags through the updated interface offered choices on six turns without changing any route. This was a UI simulation with no audio. The browser-script suite passed 51 tests.
+
+### Running the lab
+
+From the prepared Windows repository run the following for a 15-minute loopback lab. The microphone needs explicit activation and stops after five minutes. The default lab still runs without the option.
+
+~~~powershell
+$env:OPENBLAS_NUM_THREADS='1'
+$env:OMP_NUM_THREADS='1'
+& apps/api/.venv314-voice/Scripts/python.exe -I -B -X utf8 scripts/day88_live.py --kavitha
+~~~
+
+The optional mode verifies seven local WAV hashes before opening the page. It uses recorded Telugu replies for the AI introduction, fictional Python price, unavailable Java fee, correction from Java to Python, payment difficulty, beginner guidance and a brief invitation to speak. No live cloud synthesis, external audio transmission, LLM or business actions. Missing or mismatched recordings prevent this mode from starting.
+
+Use headphones. Prepare the recognizer, start the microphone, wait one second and play the introduction once. Ask about Java, correct it to Python, mention difficulty paying and say you are new to coding. If asked for the course, say “పైథాన్ కోర్సు అండి”. Stop with “వద్దు”. Review replies, end the session and save numeric results. Optional replyRating codes are 1 correct and natural, 2 correct but robotic, 3 wrong answer, 4 asked again and 5 cut off. Skipped labels are omitted. The voice field identifies the selected recording family.
+
+In 14 synthetic detector checks, the four previously unsupported follow-ups each selected their intended reply in both clean and noisy audio. Both correction probes selected the correction. Two unknown-course probes prompted clarification. One of two short fee follow-ups was misheard. In muted Edge, two of three named four-turn trials followed the entire intended sequence. One missed the course correction and the payment question that followed. In a separate five-turn trial with the course deliberately omitted, the lab requested clarification, accepted the spoken Python course name and continued correctly. Browser playback events do not measure audible stopping or physical microphone performance. The earlier seven failed probes remain open.
+
+Both Python environments passed 9,074 tests each with one warning each. The 46 JavaScript tests passed. The isolated database stopped after the run. No production flags or paid services were enabled.
+
+## Reference-led review · 28 December 2026
+
+### Round 3 · brief replies and course recovery
+
+The [short-reply panel](voice-options.md#round-3--short-replies-and-humour) received eight overall ratings. No speaker led on the two new prompts. The optional prompt planner now yields the turn after an unambiguous request to speak. Playful guidance stays confined to approved full opening turns with greeting-only history. No generated business reply or new action authority was added.
+
+The Telugu lab handles contracted fee questions such as “పైథాన్ ఫీజెంతండి?” with explicit course names. After two unresolved course requests it can play the hash-checked Day 91 examples. If the local clip is missing the original fallback remains. The optional introduction label stays in the browser and numeric export, outside recognition and routing.
+
+A muted Edge run with a complete synthetic unnamed fee question twice, followed by a named answer, returned clarification, spoken examples, then the Python fee. Two earlier attempts did not exercise that sequence. The named probe went directly to the Python fee twice, then a bare answer triggered clarification. A clipped question returned generic clarification throughout. Gain normalization still left seven of 32 cases unresolved. Shifting recognition margins on those misses recovered an occasional Java transcript without reliable Python improvement. Neither experiment was adopted. Physical microphone validation is open.
+
+Regression passed 9,067 tests per Python environment with one Starlette warning each, plus 45 browser-script tests. The disposable PostgreSQL server stopped after the run. Production flags remain disabled.
+
+The approved [Sarvam trial](voice-options.md#approved-sarvam-audition) received 30 verified overall ratings and 20 in Round 2. Kavitha led the follow-up. The quality target and first-audible-response timing remain open.
+
+### Round 2 · noisy first turns
+
+Two separate muted Edge checks used synthetic caller audio during the introduction. The prepared local worker selected the Python price and the Java unavailable response. Stop commands took 80.6 and 80.9 ms from detected frame onset. Browser playback started 707 and 734 ms after speech ended. Replies were pre-rendered. Physical interruption timing and the original caller's first-turn miss remain unverified. Regression passed 9,061 tests in each Python environment with one warning each, plus all 44 JavaScript tests. The isolated PostgreSQL instance shut down and the six disabled switches were checked in both environments.
+
+The [second listening panel](voice-options.md#round-2--kavitha-and-srinath) contains 16 new replies and four repeated controls. A separate local test sent twelve earlier fictional questions and four new ones through the 16 kHz detector and recognizer in clean and deterministic low-noise conditions. The detector received synthetic audio only.
+
+Keeping all detector margins led to 25 clarifications out of 32. Adding 40, 100 or 200 ms of quiet on both sides of every trimmed question produced 8, 13 or 18 respectively. Applying 40 ms everywhere lost one clean question. The lab now replaces discarded steady noise with 40 ms of quiet per side only for Telugu turns with unknown context and enough discarded audio. Existing clean trimming and pending fee follow-ups stay unchanged. The lab also accepts the observed spelling ఫీజ్ in an otherwise complete fee question. Uncertain names still require clarification.
+
+Correct routes increased from 23 to 25 out of 32. Two older noisy Python questions improved. Seven older cases still needed clarification. All eight new cases routed correctly before and after. No wrong price was selected. The margin was chosen using these examples, so independent recordings and physical microphone interruptions remain necessary. Memory guards stopped some combined experiments. Separate processes and single-threaded math libraries allowed completion without changing the guards.
+
+[Private timeline guide, controlled samples, pipeline, timing and regression](voice-reference-study.md) · [Voice shortlist, architecture and costs](voice-options.md)
+
+Voice acceptance remains open. The 48 initial ratings, 12 follow-up ratings and seven unique live interruptions were reviewed. Slower delivery showed no preference in the follow-up. First-turn Python recognition, expressive delivery and direct acoustic timing remain open. The two synthetic browser trials used recorded fictional replies. No deployment, training or roadmap change. The earlier checkpoints below are historical.
+
 ## Current Day 88 evidence — Maya, 23 December 2026
 
 Day 88 development checkpoint approved for publication. Voice acceptance remains open during Day 89. The latest regression supersedes the historical study below. Production voice and retention workers remain disabled. No paid services, training or provider changes.

@@ -34,6 +34,11 @@ test("continuous 20 minute calibrated background session with 200 interruptions"
   assert.equal(s.ends[i][2],false);
  }
 });
+test("a new introduction cannot turn the remaining syllables into a new command",()=>{
+ const s=fixture();s.send(12,.03);s.detector.boundary();s.detector.boundary();
+ s.send(30,.03);s.send(22);assert.equal(s.ends.length,0);
+ s.send(9,.02);s.send(22);assert.equal(s.ends.length,1);
+});
 test("full pre-roll retained, endpoint includes bounded quiet tail",()=>{
  const s=fixture();s.send(15);s.send(6,.04);s.send(21);
  assert.equal(s.ends.length,0);s.send(1);

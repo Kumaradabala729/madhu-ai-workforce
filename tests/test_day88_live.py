@@ -10,13 +10,92 @@ import pytest
 live = runpy.run_path(str(Path(__file__).resolve().parents[1] / "scripts/day88_live.py"))
 
 
+@pytest.mark.parametrize("speech,expected", [
+    ("పైథన్ ఫీజెంతండి?", (True, True, False)),
+    ("PYTHON, fee!", (True, True, False)),
+    ("జావా", (True, False, False)),
+    ("పైథామ్ ఫీజు", (False, True, False)),
+    ("వద్దు.", (False, False, True)),
+    ("JavaScript coffee nonstop private 123", (False, False, False)),
+])
+def test_lab_cues_export_only_fixed_booleans(speech, expected):
+    cues = live["lab_cues"](speech)
+    assert cues == dict(zip(("courseCue", "feeCue", "stopCue"), expected))
+    assert all(type(v) is bool for v in cues.values())
+
+
+@pytest.mark.parametrize("text,clip", [
+    ("ఒకేసారి అంత కట్టడం కష్టం అండి", "kavitha-empathy"),
+    ("వాయిదాల్లో కట్టొచ్చా అండి?", "kavitha-empathy"),
+    ("వాయిదాలో కట్టొచ్చా అండి", "kavitha-empathy"),
+    ("మీతో ఒక్క నిమిషం మాట్లాడొచ్చా?", "kavitha-listen"),
+    ("నాకు కోడింగ్ కొత్త అండి", "kavitha-mixed"),
+])
+def test_kavitha_only_handles_complete_reviewed_turns(text, clip):
+    reply = live["kavitha_reply"]
+    fallback = ("clarify", "te-clarify", "unknown")
+    assert reply(text, "Python", *fallback)[1] == clip
+    assert reply(text + " వద్దు", "Python", *fallback) == fallback
+    if clip == "kavitha-empathy":
+        assert reply(text, "Java", *fallback) == fallback
+    for route in ("stop", "ack", "complaint", "human_escalation"):
+        assert reply(text, "Python", route, None, "unknown") == (route, None, "unknown")
+
+
+@pytest.mark.parametrize("text", [
+    "Java", "next Java", "what about Java?", "మరి జావా?", "మరిజావా",
+    "నెక్స్ట్ జావా", "జావాకి ఎంత అండి?", "జావా ఫీజు", "Java-కి ఎంత అండి?",
+])
+def test_java_followup_replaces_python_without_reusing_its_price(text):
+    for previous in ("Python", "Java", live["PENDING_FEE"]):
+        assert live["kavitha_reply"](text, previous, "python_fee", "te-fee-100", "Python") == (
+            "fee_unavailable", "kavitha-repair", "Java")
+
+
+@pytest.mark.parametrize("text", [
+    "జావో", "జావ", "జావా కాదు", "JavaScript", "next", "జావా వద్దు", "Java or Python",
+    "జావా ఫీజు రిఫండ్", "Java fee refund", "మరి రూబీ", "Java-కి వద్దు",
+])
+def test_short_java_followup_does_not_guess_or_override_protected_requests(text):
+    reply = live["kavitha_reply"]
+    fallback = ("clarify", "te-clarify", "unknown")
+    assert reply(text, "Python", *fallback) == fallback
+    assert reply("Java", "unknown", *fallback) == fallback
+    for route in ("stop", "complaint", "human_escalation", "ack"):
+        assert reply("next Java", "Python", route, None, "unknown") == (route, None, "unknown")
+
+
+def test_kavitha_correction_requires_exact_question_and_prior_java():
+    reply = live["kavitha_reply"]
+    fee = ("python_fee", "te-fee-100", "Python")
+    correction = "జావా కాదు పైథాన్ కోర్సు ఫీజు ఎంత అండి?"
+    assert reply(correction, "Java", *fee)[1] == "kavitha-correction"
+    assert reply("Python course fee", "Java", *fee)[1] == "kavitha-fee"
+    assert reply("జావా ఫీజు ఎంత", "Python", "fee_unavailable", None, "Java")[1] == "kavitha-repair"
+    for question in (correction, "పైతం కోర్సు ఫీజు ఎంత", "జావా లేదా పైథాన్", "రూబీ ఫీజు ఎంత"):
+        assert reply(question, "Python", *fee) == ("clarify", "te-fees", "unknown")
+    assert reply("ఫీజు ఎంత", "unknown", *fee)[0] == "clarify"
+
+
+def test_kavitha_missing_or_changed_recording_fails_closed(tmp_path):
+    load = live["kavitha_resources"]
+    with pytest.raises(FileNotFoundError):
+        load(tmp_path)
+    (tmp_path / "sarvam2").mkdir()
+    (tmp_path / "sarvam2/welcome-kavitha_te_conversation.wav").write_bytes(b"modified")
+    with pytest.raises(ValueError, match="Unverified"):
+        load(tmp_path)
+
+
 @pytest.fixture
-def api():
+def api(request):
     with live["LabServer"](("127.0.0.1", 0), live["Handler"]) as server:
         server.host = "127.0.0.1:" + str(server.server_port)
         server.nonce = "testonly"
         server.prefix = "/testonly/"
-        server.files = {"clip/test": b"fixture"}
+        server.files = {"clip/test": b"fixture", "clip/te-repeat-question": b"retry"}
+        if getattr(request, "param", None) == "examples":
+            server.files["clip/te-course-examples"] = b"examples"
         server.page = b"lab"
         calls = []
         def recognize(item):
@@ -29,6 +108,10 @@ def api():
                 return {"failure": "private exception text"}
             if item[-1] == 6:
                 return {"failure": "no_speech", "clip": "never-play"}
+            if item[-1] in (7, 8):
+                return {"turn": item[-1], "route": "clarify", "topic": "unknown",
+                        "clip": "te-clarify", "metrics": {"clarification":
+                            "request_unresolved" if item[-1] == 7 else "course_unresolved"}}
             return {"turn": item[-1], "clip": None}
         server.recognize = recognize
         thread = threading.Thread(target=server.serve_forever, args=(.02,), daemon=True)
@@ -72,6 +155,54 @@ def test_valid_turn_never_echoes_audio(api):
     assert calls==[("te","unknown",2)]
 
 
+@pytest.mark.parametrize("language,topic,turn,expected", [
+    ("te", "awaiting_fee_course", "7", "te-repeat-question"),
+    ("te", "awaiting_fee_course", "8", "te-clarify"),
+    ("te", "Python", "7", "te-clarify"),
+    ("hi", "awaiting_fee_course", "7", "te-clarify"),
+])
+def test_repair_changes_only_the_failed_telugu_followup_clip(api, language, topic, turn, expected):
+    status, _, raw = api[0]({"X-Language":language, "X-Topic":topic, "X-Turn":turn})
+    body = json.loads(raw)
+    assert status == 200 and body["clip"] == expected
+    assert body["route"] == "clarify" and body["topic"] == "unknown"
+    assert body["metrics"]["clarification"] == ("request_unresolved" if turn=="7" else "course_unresolved")
+
+
+@pytest.mark.parametrize("api", ["examples"], indirect=True)
+def test_repeat_course_examples_only_on_unresolved_telugu_fee_followup(api):
+    for lang, topic, turn, clip in [
+        ("te", "awaiting_fee_course", "8", "te-course-examples"),
+        ("te", "awaiting_fee_course", "7", "te-repeat-question"),
+        ("te", "unknown", "8", "te-clarify"),
+        ("te", "Python", "8", "te-clarify"),
+        ("hi", "awaiting_fee_course", "8", "te-clarify"),
+    ]:
+        code, _, raw = api[0]({"X-Language":lang, "X-Topic":topic, "X-Turn":turn})
+        response = json.loads(raw)
+        assert code == 200 and response["clip"] == clip
+        assert response["route"] == "clarify" and response["topic"] == "unknown"
+
+
+def test_course_examples_missing_or_tampered(tmp_path):
+    path = tmp_path / "prompt.wav"
+    assert live["load_course_prompt"](path) is None
+    path.write_bytes(b"wrong clip")
+    with pytest.raises(ValueError, match="Invalid course prompt"):
+        live["load_course_prompt"](path)
+
+
+def test_optional_retry_clip_never_accepts_modified_audio(tmp_path, monkeypatch):
+    retry = runpy.run_path(str(Path(__file__).resolve().parents[1] / "scripts/day92_retry.py"))
+    load = retry["load_reply"]
+    monkeypatch.setitem(load.__globals__, "FOLDER", tmp_path)
+    assert load() is None
+    (tmp_path/(retry["KEY"]+".wav")).write_bytes(b"changed")
+    (tmp_path/(retry["KEY"]+".json")).write_text("{}")
+    with pytest.raises(ValueError, match="Invalid local retry clip"):
+        load()
+
+
 @pytest.mark.parametrize("path", ["/", "/testonly/../.env", "/testonly/clip/test/..", "/testonly/%2e%2e"])
 def test_no_arbitrary_paths(api,path):
     assert api[0](path=path,method="GET")[0]==404
@@ -95,7 +226,7 @@ def test_stop_precedes_business_action():
     "పైథాన్ కోర్సు ఫీజు ఎంత అండి?", "పైథన్ కోర్సు ఫీజు ఎంత అండి",
     "పైథాన్ కోర్స్ ఫీస్ ఎంతండి?", "Python కోర్సుకు ఫీజు ఎంతండీ",
     "పైథాన్ ఫీజు ఎంత", "పైథాన్ కోర్సు ఫీజు ఎంత?",
-    "పైథాన్ కోస్ ఫీస్ ఎంతండి"
+    "పైథాన్ కోస్ ఫీస్ ఎంతండి", "పైథాన్ ఫిజు ఎంత", "Python fee-ju.",
 ])
 def test_direct_telugu_fee_with_polite_endings(question):
     from app.services.intent_detection import detect_intent
@@ -110,6 +241,7 @@ def test_direct_telugu_fee_with_polite_endings(question):
 
 @pytest.mark.parametrize("text", [
     "పైథాన్ కాదు జావా ఫీజు ఎంత", "పైథాంగ్ కోర్స్ ఫీస్ ఎంతండి",
+    "Python, Java feeju", "Python fee-ju refund", "Python ఫిజు వద్దు",
     "పైథమ్ కోర్సు ఫిజు ఎంత", "ఫీజు కొంచెం తగ్గించగలరా", "ఫీజు ఎంత అండి",
     "పైథాన్ కోర్సు ఫీజు ఎంత అండి వద్దు", "పైథాన్ లేదా జావా ఫీజు ఎంత?"
 ])
@@ -117,10 +249,48 @@ def test_ambiguous_or_compound_speech_never_rewritten(text):
     assert live["normalize_direct_fee"](text, "te") == text
 
 
-def test_other_course_does_not_get_python_fee():
-    text = "జావా కోర్సు ఫీజు ఎంత అండి?"
+@pytest.mark.parametrize("text", ["జావా కోర్సు ఫీజు ఎంత అండి?", "Java, feeju."])
+def test_other_course_does_not_get_python_fee(text):
     assert live["normalize_direct_fee"](text, "te") == "Java course fee"
     assert live["normalize_direct_fee"](text, "hi") == text
+
+
+@pytest.mark.parametrize("text,course", [
+    ("Python fee", "Python"), ("పైథన్ ఫీజు", "Python"),
+    ("పైథాన్ కోర్సుకి ఫీజు ఎంత అవుతుంది?", "Python"),
+    ("పైథాన్ ఫీజు చెప్పండి", "Python"), ("పైథాన్ ఫీజుఎంత", "Python"),
+    ("జావాకి ఫీజు ఎంత చెప్పండి", "Java"),
+    ("పైథాన్ ఫీ?", "Python"), ("PYTHON కోర్స్ fees అండి", "Python"),
+    ("జావా ఫీజు", "Java"), ("Java course fee", "Java"),
+])
+def test_short_named_fee_takes_precedence_over_stale_history(text, course):
+    for previous in ("unknown", "Java", "Python", live["PENDING_FEE"]):
+        question = live["normalize_direct_fee"](text, "te", previous)
+        assert question == course + " course fee"
+        assert live["telugu_fee_recovery"](question, "te") is None
+        action, clip = live["route"](question, "fee_enquiry", "te", course)
+        result = live["kavitha_reply"](question, previous, action, clip, course)
+        assert result[1] == ("kavitha-fee" if course == "Python" else "kavitha-repair")
+
+
+@pytest.mark.parametrize("text", [
+    "జేవా ఫీజు", "పైథామ్ ఫీజు", "Ruby fee", "పైథాన్ సీ", "పైఠొన్సీ",
+    "Python fee వద్దు", "Java Python fee", "Python fee refund", "fee", "పైథాన్",
+])
+def test_short_question_cannot_guess_a_python_price(text):
+    assert live["normalize_direct_fee"](text, "te", "Python") == text
+    assert live["kavitha_reply"](text, "Python", "python_fee", "te-fee-100", "Python")[0] == "clarify"
+    assert live["normalize_direct_fee"](text, "hi") == text
+
+
+def test_contracted_telugu_fee_requires_unambiguous_course():
+    normalize = live["normalize_direct_fee"]
+    recovery = live["telugu_fee_recovery"]
+    assert normalize("పైథాన్ ఫీజెంతండి?", "te") == "Python course fee"
+    assert normalize("జావా కోర్సు ఫీజెంత?", "te", "Python") == "Java course fee"
+    assert normalize("పైథాన్ ఫీజెంత వద్దు", "te") == "పైథాన్ ఫీజెంత వద్దు"
+    assert recovery("అస్పష్టం ఫీజెంతండి?", "te") == ("clarify", "te-fees", "unknown")
+    assert recovery("పైథాన్ కాదు జావా ఫీజెంత?", "te")[0] == "fee_unavailable"
 
 
 @pytest.mark.parametrize("name", ["పైతాన్", "పైథాంగ్", "అస్పష్టం", "unknown"])
@@ -147,6 +317,29 @@ def test_stationary_noise_trim_keeps_middle_and_falls_back_on_single_sided_noise
     trim = live["trim_detector_padding"]
     assert trim(noise*1500 + speech + noise*4500) == noise*160 + speech + noise*320
     assert trim(noise*1500 + speech) == noise*1500 + speech
+
+
+def test_fresh_noisy_turn_preserves_speech_and_bounds_quiet_edges():
+    noise = b"\x53\x00\xad\xff"
+    speech = b"\x20\x03"*3000 + noise*3000 + b"\xe0\xfc"*3000
+    trim = live["trim_detector_padding"]
+    pcm = noise*1500 + speech + noise*4500
+    assert trim(pcm, fresh_turn=True) == bytes(1280) + trim(pcm) + bytes(1280)
+    for other in (noise*400 + speech + noise*4500, speech, pcm[:6000],
+                  bytes(6000) + speech + bytes(18000), noise*1500 + speech):
+        assert trim(other, fresh_turn=True) == trim(other)
+
+
+@pytest.mark.parametrize("course,expected", [("పైథాన్", "Python"), ("జావా", "Java")])
+def test_fee_variant_requires_known_name_and_whole_question(course, expected):
+    text = f"{course} కోర్స్ ఫీజ్ ఎంత?"
+    normalize = live["normalize_direct_fee"]
+    assert normalize(text, "te") == expected + " course fee"
+    assert normalize(text, "hi") == text
+    assert normalize(text + " వద్దు", "te") == text + " వద్దు"
+    unclear = "పైతాన్ కోర్స్ ఫీజ్ ఎంత?"
+    assert normalize(unclear, "te", "Python") == unclear
+    assert live["telugu_fee_recovery"](unclear, "te") == ("clarify", "te-fees", "unknown")
 
 
 @pytest.mark.parametrize("answer,course", [

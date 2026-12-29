@@ -6,30 +6,70 @@ body{max-width:760px;margin:30px auto;padding:0 15px;font:18px/1.6 system-ui;col
 button,select{background:white;border:1px solid #155f57;border-radius:10px;padding:12px;font:inherit;margin:5px}
 button:disabled{opacity:.45}#start{background:#125950;color:white}
 article{background:white;padding:18px;border-radius:16px}output{display:block;font-weight:600}
+#response:not(:empty),#feeChoice{background:#fff5d6;color:#392b10;padding:12px;border-radius:10px}
+#feeChoice{border:1px solid #9e7924}
 </style>
 <h1>మాయ · Live interruption lab</h1>
+<article id="kavitha" hidden>
+<h2>Kavitha · తెలుగు సంభాషణ</h2>
+<p>Use headphones. Press Prepare voice, then Start microphone. After one quiet second, play the introduction once. Try these in order, speaking over Maya if you like.</p>
+<ol lang="te">
+<li>పైథాన్ కోర్సు ఫీజు ఎంత అండి?</li>
+<li>మరి జావా?</li>
+<li>పైథాన్ ఫీజు ఎంత?</li>
+<li>ఒకేసారి అంత కట్టడం కష్టం అండి.</li>
+<li>నాకు కోడింగ్ కొత్త అండి.</li>
+<li>వద్దు.</li>
+</ol>
+<p>Telugu uses seven offline Kavitha recordings. If Maya misses the course, check the highlighted question near the microphone controls. Tap Python or Java to hear its answer. Maya waits for your choice without repeating “చెప్పండి, వింటున్నా”. Other languages use the original lab voices. The Python price is fictional. End the session and save numeric results after testing.</p>
+<div id="turnRatings" hidden>
+<h3>Review each reply</h3>
+<p>Rate how well Maya answered. Skip any reply you could not hear. For Telugu, the lab checks for known course names, fee words and stop words before interpreting the request. Results include only yes/no flags for those cues. A match alone cannot establish what you meant.</p>
+<div id="replyList"></div>
+</div>
+</article>
 <p>Wear headphones. This isolated test sends up to eight seconds of microphone sound per turn to the local recognizer on this laptop. No audio or transcript is saved. Use fictional details only. No bookings, calls or account changes.</p>
 <article>
 <label>Spoken input <select id="lang"><option value="te">తెలుగు</option><option value="hi">हिन्दी</option><option value="en">English</option></select></label>
 <button id="prepare">Prepare voice</button>
 <button id="start">Start microphone</button><button id="stop">End session</button>
 <button id="speak" disabled>Play introduction</button>
+<p>To switch languages between turns, use Spoken input. This stops the current clip and clears the previous course. Ask the full question in the new language. The microphone stays on until you end the session or the safety timeout expires.</p>
 <p id="progress">0 introductions rated</p>
 <output id="status">Microphone off</output>
+<p id="response" role="status"></p>
+<fieldset id="feeChoice" hidden>
+<legend>ఏ కోర్సు ఫీజు కావాలి?</legend>
+<button id="pythonFee">Python</button><button id="javaFee">Java</button>
+<button id="skipFee">Cancel</button>
+<p lang="te">కోర్సు ఎంచుకోండి లేదా పూర్తి ప్రశ్న అడగండి. ఉదాహరణలు</p>
+<ul lang="te"><li>పైథాన్ కోర్సు అండి. పైథాన్ ఫీజు ఎంత?</li><li>జావా ఫీజు ఎంత?</li></ul>
+<p>Manual answers are recorded separately from speech recognition. These are fictional examples.</p>
+</fieldset>
 <p>Optional preparation uses a synthetic clip before microphone access. Start within 90 seconds. The recognizer unloads after 90 seconds of inactivity.</p>
 <label>Microphone level <meter id="level" min="0" max="100" value="0"></meter></label>
 <p id="span">Check that the meter moves while you speak.</p>
 <p>Stay quiet for one second. Click <strong>Play introduction</strong> for each trial. Start talking as soon as you hear Maya. Rate what happened below, then repeat with the next phrase.</p>
 <ol>
 <li>పైథాన్ కోర్సు ఫీజు ఎంత అండి? — Expect the fictional ₹8,000 price.</li>
-<li>జావా కోర్సు ఫీజు ఎంత అండి? — Expect an offer of help without quoting a price.</li>
+<li>జావా కోర్సు ఫీజు ఎంత అండి? — Expect no price because Java fee details are unavailable.</li>
 <li>వద్దు — Maya should stop.</li>
 <li>Stay silent — Maya should finish the introduction.</li>
 </ol>
-<p id="response"></p>
 <div><button id="earlier" disabled>Previous</button>
 <strong id="reviewNumber">No introductions yet</strong>
 <button id="later" disabled>Next</button></div>
+<label>What did you say during this introduction?
+<select id="trialInput" disabled>
+<option value="">Unsure / skip</option>
+<option value="python">Python fee · పైథాన్ ఫీజెంతండి?</option>
+<option value="java">Java fee · జావా ఫీజెంతండి?</option>
+<option value="unnamed">Fee without a course name</option>
+<option value="stop">Stop · వద్దు</option>
+<option value="silence">Stayed silent</option>
+<option value="other">Something else</option>
+</select></label>
+<p>This optional label is saved with the results. It never guides Maya's answer.</p>
 <label>What happened during this introduction?
 <select id="observed" disabled>
 <option value="">Unsure / skip</option>

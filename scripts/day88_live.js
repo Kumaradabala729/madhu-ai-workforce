@@ -1,5 +1,6 @@
 "use strict";
 const $=id=>document.getElementById(id);
+const sarvamTrial=$("consent")?.type==="checkbox";
 let session=null,turn=0,player=null,request=null,history=[],started=0;
 const records=[];
 // Downloads are cumulative within this page, including across microphone restarts.
@@ -21,17 +22,101 @@ function review(index){
     reviewIndex=index;
     $("observed").value=introductions[index].observation||"";
     $("observed").disabled=false;
+    $("trialInput").value=introductions[index].trialInput||"";
+    $("trialInput").disabled=false;
     showProgress();
 }
 $("earlier").onclick=()=>review(reviewIndex-1);
+$("trialInput").onchange=()=>{
+    const intro=introductions[reviewIndex];
+    if(!intro)return;
+    const value=$("trialInput").value;
+    if(["python","java","unnamed","stop","silence","other"].includes(value))intro.trialInput=value;
+    else delete intro.trialInput;
+};
 $("later").onclick=()=>review(reviewIndex+1);
 function state(text){$("status").textContent=text}
+function kavithaTelugu(){
+    return $("kavitha").hidden===false && $("lang").value==="te";
+}
+function kavithaPlayback(info){
+    const course="ఏ కోర్సు ఫీజు కావాలండి? పైథాన్ లేదా జావా అని చెప్పండి.";
+    const retry="క్షమించండి, మీ ప్రశ్న ఇంకోసారి చెప్తారా? కోర్సు పేరుతో పాటు ఫీజు కూడా అడగండి.";
+    if(info.clip==="te-repeat-question")return ["kavitha-listen",retry];
+    if(info.route==="clarify"||info.route==="python"){
+        return ["kavitha-listen",info.metrics?.clarification==="course_unresolved"||info.route==="python"
+            ? course : "మీ ప్రశ్న ఇంకోసారి చెప్తారా?"];
+    }
+    if(info.clip.startsWith("kavitha-"))return [info.clip,"Kavitha · "+info.route];
+    const messages={
+        fee_unavailable:"ఆ కోర్సు ఫీజు వివరాలు నా దగ్గర లేవండి.",
+        human_escalation:"ఈ టెస్ట్‌లో కాల్ కలపలేనండి. మీ ప్రశ్న చెప్పండి.",
+        complaint:"మీకు ఇబ్బంది కలిగినందుకు క్షమించండి. ఏం జరిగిందో చెప్పండి.",
+        demo_question:"డెమోకి మీకు ఏ సమయం వీలవుతుంది?"
+    };
+    return ["kavitha-listen",messages[info.route]||retry];
+}
+function showReplyRating(row){
+    const list=$("replyList");
+    const label=document.createElement("label");
+    label.style.display="block";
+    label.textContent="Turn "+row.turn+" · "+(row.voice==="kavitha"?"Kavitha":"Lab voice")+" ";
+    if(typeof row.courseCue==="boolean"){
+        const cues=[];
+        if(row.courseCue)cues.push("course name");
+        if(row.feeCue)cues.push("fee");
+        if(row.stopCue)cues.push("stop");
+        label.textContent+=" · Recognized cues: "+(cues.join(", ")||"none")+" ";
+    }
+    const select=document.createElement("select");
+    const choices=["Skip","Correct and natural","Correct but robotic","Wrong answer","Asked again","Cut off"];
+    for(const [index,title] of choices.entries())select.add(new Option(title,String(index)));
+    select.onchange=()=>{
+        const value=Number(select.value);
+        if(Number.isInteger(value)&&value>0&&value<choices.length)row.replyRating=value;
+        else delete row.replyRating;
+    };
+    label.append(select);
+    label.dataset.turn=String(row.turn);
+    list.append(label);
+    while(list.firstElementChild && Number(list.firstElementChild.dataset.turn)<records[0].turn)
+        list.firstElementChild.remove();
+    $("turnRatings").hidden=false;
+}
+function clearChoice(){
+    $("feeChoice").hidden=true;
+    for(const id of ["pythonFee","javaFee","skipFee"])$(id).onclick=null;
+}
+function offerChoice(row, manualOnly=false){
+    $("feeChoice").hidden=false;
+    row.choiceOffered=true;
+    function choose(topic){
+        if(!session || row.turn!==turn || session.row!==row || $("lang").value!=="te")return;
+        if(manualOnly ? !kavithaTelugu() || history.length!==0 :
+            history[0]!=="awaiting_fee_course")return;
+        cancelTurn();
+        session.lastFallback=false;
+        history=[];
+        $("response").textContent="";
+        if(!topic){row.manualRecovery="cancelled";state("Listening");return}
+        // Preserve the original recognition outcome and timings.
+        row.manualRecovery="selected";
+        row.manualPlayback={turn};
+        $("response").textContent="Manual choice · synthetic example";
+        const clips=kavithaTelugu()?["kavitha-fee","kavitha-repair"]:["te-fee-100","te-fee-unavailable"];
+        play(clips[topic==="Python"?0:1],row.manualPlayback);
+    }
+    $("pythonFee").onclick=()=>choose("Python");
+    $("javaFee").onclick=()=>choose("Java");
+    $("skipFee").onclick=()=>choose(null);
+}
 function cancelTurn(){
+    clearChoice();
     turn++;
     playingSince=null;
     request?.abort();request=null;
     if(player){
-        player.onended=player.onplaying=player.onerror=null;
+        player.onended=player.onplaying=player.onerror=player.onwaiting=null;
         player.pause();player.removeAttribute("src");player.load();player=null;
     }
 }
@@ -61,20 +146,30 @@ function play(key,record){
         if(!valid())return;
         const now=performance.now();
         playingSince=now;
-        record.playEventMs=now-begin;
-        if(record.endpoint!==undefined)record.endToPlaybackMs=now-record.endpoint;
-        if(record.onset!==undefined)record.onsetToPlaybackMs=now-record.onset;
+        if(record.playEventMs===undefined){
+            record.playEventMs=now-begin;
+            if(record.voice){
+                session.lastFallback=!!record.spokenFallback;
+                showReplyRating(record);
+            }
+            if(record.endpoint!==undefined)record.endToPlaybackMs=now-record.endpoint;
+            if(record.onset!==undefined)record.onsetToPlaybackMs=now-record.onset;
+        }else record.resumes=(record.resumes||0)+1;
         state("Maya speaking · interrupt now");
     };
-    audio.onerror=()=>{if(valid()){cancelTurn();state("Clip unavailable · retry")}};
-    audio.onwaiting=()=>{if(valid())playingSince=null};
+    audio.onerror=()=>{if(valid()){history=[];cancelTurn();state("Clip unavailable · retry")}};
+    audio.onwaiting=()=>{if(valid()){
+        if(playingSince!==null)record.stalls=(record.stalls||0)+1;
+        playingSince=null;
+    }};
     audio.onended=()=>{if(valid()){
         record.playbackEnded=true;
         player=null;playingSince=null;state("Listening");
     }};
-    audio.play().catch(()=>{if(valid()){cancelTurn();state("Playback unavailable · press Play")}});
+    audio.play().catch(()=>{if(valid()){history=[];cancelTurn();state("Playback unavailable · press Play")}});
 }
 function recordStart(onset){
+    $("lang").disabled=true;
     const interrupted=!!player && playingSince!==null && onset>=playingSince &&
         !player.paused && !player.ended;
     const row={onset,turn:0,capture,interrupted,previousPending:!!request};
@@ -92,7 +187,7 @@ function recordStart(onset){
     state(interrupted?"Interruption detected · listening":"Listening to your turn");
 }
 async function respond(pcm,endpoint,clipped){
-    const row=session.row;
+    const row=session?.row;
     if(!row||row.turn!==turn){pcm?.fill(0);return}
     const previous=history.at(-1)||"unknown";
     // Consume context once. Only a current, successful turn may restore it.
@@ -104,14 +199,16 @@ async function respond(pcm,endpoint,clipped){
         " · detected span "+seconds.toFixed(2)+" s"+
         (seconds<0.5?" · If you spoke a full sentence, check your microphone level.":"");
     row.endpointDelayMs=performance.now()-endpoint;
-    if(clipped){pcm?.fill(0);row.clipped=true;state("Long turn · please repeat more briefly");return}
+    if(clipped){pcm?.fill(0);row.clipped=true;$("lang").disabled=false;state("Long turn · please repeat more briefly");return}
     const controller=request=new AbortController();
     const start=performance.now();
     const timeout=setTimeout(()=>controller.abort(),15000);
     try{
-        state("Recognizing locally");
+        if(sarvamTrial && !$("consent").checked){closeSession();return}
+        state(sarvamTrial?"Recognizing with Sarvam":"Recognizing locally");
         const response=await fetch("turn",{
             method:"POST",headers:{"Content-Type":"application/octet-stream",
+                ...(sarvamTrial?{"X-Trial-Consent":"saaras-te"}:{}),
                 "X-Lab":location.pathname.split("/")[1],"X-Language":$("lang").value,
                 "X-Topic":previous,"X-Turn":String(row.turn)},
             body:pcm,signal:controller.signal,credentials:"omit",redirect:"error"
@@ -119,36 +216,78 @@ async function respond(pcm,endpoint,clipped){
         if(!response.ok){
             row.httpStatus=response.status;
             const detail=await response.json().catch(()=>({}));
-            row.failure=["memory_guard","worker_timeout","worker_error","recognition_error","no_speech"]
+            row.failure=["memory_guard","worker_timeout","worker_error","recognition_error","no_speech","trial_limit"]
                 .includes(detail?.failure)?detail.failure:"http_error";
             throw Error("Recognition failed");
         }
         const info=await response.json();
-        if(row.turn!==turn||info.turn!==turn||!session)return;
+        if(row.turn!==turn||info.turn!==turn||!session||request!==controller){
+            row.discarded=true;
+            return;
+        }
+        if(controller.signal.aborted)throw Error("Expired turn");
         Object.assign(row,info.metrics,{responseMs:performance.now()-start,route:info.route});
         if(info.route==="stop")history=[];
         else if(info.route==="clarify"&&info.metrics?.clarification==="course_unresolved")
             history=["awaiting_fee_course"];
-        else if(["python","python_fee","fee_unavailable","ack"].includes(info.route)
+        else if(["python","python_fee","fee_unavailable","installments","ack"].includes(info.route)
                 && ["Python","Java","Data Analytics"].includes(info.topic))history=[info.topic];
         $("response").textContent=info.route==="clarify" &&
             info.metrics?.clarification==="course_unresolved" && $("lang").value==="te"
-            ? "ఏ కోర్సు ఫీజు కావాలండి? ఉదాహరణకు పైథాన్ కోర్సు లేదా జావా అని చెప్పండి."
+            ? "ఏ కోర్సు ఫీజు కావాలండి? పైథాన్ కోర్సు లేదా జావా గురించి అడగడానికి కింద ఉదాహరణలు చూడండి."
             : "Local route · "+info.route;
-        if(info.clip)play(info.clip,row);
+        if(info.clip==="te-repeat-question"){
+            $("response").textContent="క్షమించండి. మీ ప్రశ్న ఇంకోసారి చెప్తారా? "+
+                "కోర్సు పేరుతో పాటు ఫీజు కూడా అడగండి. ఉదాహరణకు, “జావా ఫీజు ఎంత?” లేదా “పైథాన్ ఫీజు ఎంత?”";
+        }
+        let clip=info.clip;
+        let manualOnly=false;
+        if(kavithaTelugu() && clip){
+            [clip,$("response").textContent]=kavithaPlayback(info);
+            row.voice="kavitha";
+            if(clip!==info.clip){
+                const offerExamples=info.route==="clarify" && !row.stopCue &&
+                    (row.feeCue===true || row.courseCue===true ||
+                     previous==="awaiting_fee_course" || session.lastFallback);
+                if(offerExamples && history.length===0){
+                    manualOnly=true;
+                    $("response").textContent=row.courseCue && !row.feeCue
+                        ? "కోర్సు పేరు వినిపించింది. ఫీజు తెలుసుకోవాలంటే కింద కోర్సు ఎంచుకోండి లేదా పూర్తి ప్రశ్న అడగండి."
+                        : "మీ ప్రశ్న అర్థం కాలేదండి. మళ్లీ అడగండి. ఫీజు తెలుసుకోవాలంటే కింద కోర్సు ఎంచుకోండి.";
+                }
+                if(info.route==="clarify" && session.lastFallback){
+                    row.visualFallback=true;
+                    delete row.voice;
+                    clip=null;
+                }else row.spokenFallback=true;
+            }
+        }
+        if(!row.spokenFallback && !row.visualFallback)session.lastFallback=false;
+        if((history[0]==="awaiting_fee_course" && $("lang").value==="te")||manualOnly)
+            offerChoice(row,manualOnly);
+        if(clip)play(clip,row);
+        else if(row.visualFallback)state("Listening · see the question below");
         else state("Listening · no action taken");
     }catch{
         if(row.turn===turn){
             row.failed=true;
             row.responseMs=performance.now()-start;
             row.failure??=controller.signal.aborted?"client_timeout":"request_error";
+            if(sarvamTrial && row.failure!=="no_speech"){
+                closeSession(row.failure==="trial_limit"?"Trial ended · save numeric results":
+                    "Test stopped · "+row.failure);
+                return;
+            }
             state(row.failure==="no_speech"?"No clear words detected · please repeat the full question":
                 row.failure==="memory_guard"?"Low memory · close unused apps before retrying":
                 "Recognition unavailable · "+row.failure);
         }else row.discarded=true;
     }finally{
         pcm.fill(0);clearTimeout(timeout);
-        if(request===controller)request=null;
+        if(request===controller){
+            request=null;
+            if(session&&row.turn===turn)$("lang").disabled=false;
+        }
     }
 }
 const worklet=`
@@ -171,6 +310,7 @@ class Frames extends AudioWorkletProcessor {
 }
 registerProcessor("frames",Frames)`;
 $("prepare").onclick=async()=>{
+    if(sarvamTrial)return;
     if(session||preparing)return;
     const controller=preparing=new AbortController();
     const timer=setTimeout(()=>controller.abort(),15000);
@@ -212,6 +352,10 @@ $("prepare").onclick=async()=>{
 };
 $("start").onclick=async()=>{
     if(session||preparing)return;
+    if(sarvamTrial){
+        if(!$("consent").checked){state("Check the Sarvam consent box first");return}
+        $("consent").onchange=()=>{if(!$("consent").checked)closeSession()};
+    }
     $("prepare").disabled=true;
     const s=session={};$("start").disabled=true;$("lang").disabled=true;
     try{
@@ -235,8 +379,10 @@ $("start").onclick=async()=>{
         const detector=segmenter(recordStart,respond,level=>{
             if(level>.06){closeSession("Too noisy · use headphones");return}
             $("speak").disabled=false;
+            $("lang").disabled=false;
             state("Ready · press Play introduction");
         });
+        s.detector=detector;
         let last,peak=0,frames=0;
         s.node.port.onmessage=event=>{
             if(s!==session)return;
@@ -258,9 +404,26 @@ $("start").onclick=async()=>{
         s.timer=setTimeout(()=>closeSession("Time limit reached"),300000);
     }catch{if(session===s)closeSession("Microphone or audio unavailable")}
 };
+$("lang").onchange=()=>{
+    if(!session||$("lang").disabled||request||!session.detector)return;
+    if(!["te","hi","en"].includes($("lang").value)){
+        closeSession("Unsupported language");return;
+    }
+    cancelTurn();
+    session.detector.boundary();
+    session.lastFallback=false;
+    session.row=null;
+    history=[];
+    $("response").textContent="";
+    state("Language changed · ask your full question");
+};
 $("speak").onclick=()=>{
     if(!session)return;
     cancelTurn();
+    session.detector?.boundary();
+    session.lastFallback=false;
+    session.row=null;
+    $("lang").disabled=false;
     history=[];
     $("response").textContent="";
     const intro={capture,turn,observation:null,playbackEnded:false};
@@ -289,5 +452,5 @@ $("download").onclick=()=>{
     const unrated=introductions.filter(item=>!item.observation).length;
     if(unrated)$("saved").textContent+=" Unrated introductions: "+unrated+". Review them above and save again if you remember.";
     a.href=URL.createObjectURL(new Blob([JSON.stringify({session:exportId,records,incompleteTurns,preparation,introductions})],{type:"application/json"}));
-    a.download="maya-live-metrics.json";a.click();setTimeout(()=>URL.revokeObjectURL(a.href),3000);
+    a.download=sarvamTrial?"maya-saaras-metrics.json":"maya-live-metrics.json";a.click();setTimeout(()=>URL.revokeObjectURL(a.href),3000);
 };

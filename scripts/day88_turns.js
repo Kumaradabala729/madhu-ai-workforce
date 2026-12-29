@@ -73,5 +73,12 @@ function segmenter(onStart, onEnd, onNoise) {
             onEnd(pcm,last,false);
         }
     }
-    return {push,clear};
+    function boundary(){
+        // Never interpret the end of a discarded or unfinished sentence
+        // as a new request after a language change or introduction.
+        const unfinished=discarding||speech!==null||soft.length>0;
+        clear();
+        discarding=unfinished;
+    }
+    return {push,clear,boundary};
 }

@@ -344,6 +344,28 @@ def normalize_context_text(
 
 # Only complete questions may carry an earlier course across languages.
 LOCAL_ENQUIRIES: Dict[str, ContextAttribute] = {
+    "ఫీజెంతండి": "fee",
+    "ఫీజు ఎంత పడుతుందండి": "fee",
+    "ఫీజు ఎంత అయితది": "fee",
+    "ఫీజు ఎంతైతదండి": "fee",
+    "కోర్సుకి ఎంత కట్టాలి": "fee",
+    "కోర్సు ఫీజు ఎంత పడుతుంది": "fee",
+    "course ఫీజు ఎంత": "fee",
+    "కోర్సు fee ఎంత": "fee",
+    "course fees entha": "fee",
+    "fee entha padutundi": "fee",
+    "క్లాసులు ఎప్పట్నుంచి": "schedule",
+    "క్లాసులు ఎప్పుడు మొదలవుతాయండి": "schedule",
+    "బ్యాచ్ ఎప్పుడు స్టార్ట్ అయితది": "schedule",
+    "next batch ఎప్పుడండి": "schedule",
+    "next batch eppudu andi": "schedule",
+    "classes ఎప్పుడు start అవుతాయి": "schedule",
+    "ఎన్ని నెలలు పడుతుందండి": "duration",
+    "కోర్సు ఎన్నాళ్లు ఉంటుంది": "duration",
+    "కోర్సు ఎన్ని నెలలుంటది": "duration",
+    "course duration ఎంత": "duration",
+    "course enni months": "duration",
+    "duration entha andi": "duration",
     "ఫీజు ఎంత అండి": "fee",
     "ఫీజు ఎంత అండీ": "fee",
     "ఫీస్ ఎంతండి": "fee",
@@ -426,6 +448,10 @@ def localized_attribute(text: str) -> Optional[ContextAttribute]:
 
 # Exact spellings only. The organization still supplies the actual subject.
 _TELUGU_COURSES = {"పైథాన్": "python", "పైథన్": "python", "జావా": "java"}
+_CONTINUING_ACKS = frozenset({
+    "సరే అండి", "సరేనండి", "అర్థమైందండి", "సరే అర్థమైంది",
+    "okay got it", "got it thanks", "ठीक है समझ गया", "ठीक है समझ गई",
+})
 
 
 def localized_subject_attribute(text: str, subject: str) -> Optional[ContextAttribute]:
@@ -743,6 +769,42 @@ SUBJECT_CORRECTION_PATTERN = re.compile(
 def match_subject_correction(text: str):
     return (SUBJECT_CORRECTION_PATTERN.fullmatch(text)
             or LOCAL_CORRECTION_PATTERN.fullmatch(text))
+
+
+def _spoken_correction(normalized: str, candidates: Sequence[str]) -> Optional["SafeSubjectSelection"]:
+    """Resolve a complete Telugu correction using two distinct catalog names."""
+    match = LOCAL_CORRECTION_PATTERN.fullmatch(normalized)
+    if not match:
+        return None
+    old, replacement = (part.strip() for part in match.groups())
+    name, _, question = replacement.partition(" ")
+    if old not in _TELUGU_COURSES and name not in _TELUGU_COURSES:
+        return None
+    # Preserve the normal resolver for catalogs with only native titles.
+    catalog = {normalize_context_text(item): item for item in candidates}
+    if old in catalog and name in catalog and not any(
+        _TELUGU_COURSES.get(token) in catalog for token in (old, name)
+    ):
+        return None
+    blocked = SafeSubjectSelection(
+        requires_clarification=True, blocks_history=True,
+        reason="unresolved_subject_correction",
+    )
+    if question and localized_attribute(question) not in ("fee", "schedule", "duration"):
+        return blocked
+    resolved = []
+    for token in (old, name):
+        key = _TELUGU_COURSES.get(token, token)
+        if key not in ("python", "java") or key not in catalog:
+            return blocked
+        if token != key and token in catalog:
+            return blocked
+        resolved.append(catalog[key])
+    if resolved[0] == resolved[1]:
+        return blocked
+    if set(find_mentioned_subjects(normalized, candidates)) - set(resolved):
+        return blocked
+    return SafeSubjectSelection(subjects=(resolved[1],), reason="explicit_subject_correction")
 
 
 SUBJECT_NEGATION_PATTERN = re.compile(
@@ -1114,6 +1176,10 @@ def select_safe_subjects(
         normalized,
         validated_candidates,
     )
+
+    spoken_correction = _spoken_correction(normalized, validated_candidates)
+    if spoken_correction is not None:
+        return spoken_correction
 
     # Limit aliases to a complete, single-course localized enquiry. Do not
     # reinterpret a native catalog entry, correction or compound course.
@@ -1774,6 +1840,7 @@ def resolve_historical_context(
     examined_user_messages = 0
 
     relevant_messages = []
+    skipped_ack = False
 
     # --------------------------------------------------
     # PHASE 1: BOUNDED REVERSE HISTORY SCAN
@@ -1794,6 +1861,17 @@ def resolve_historical_context(
         )
 
         subjects = selection.subjects
+
+        # Permit one explicit acknowledgment within the same bounded scan.
+        # It never supplies a subject, consumes a user turn, and cannot cross
+        # another acknowledgment, a topic boundary or the history limit.
+        if (not skipped_ack and not subjects and not selection.blocks_history
+                and not selection.requires_clarification
+                and normalize_context_text(message.content).rstrip(".!।") in _CONTINUING_ACKS):
+            if examined_user_messages >= MAX_HISTORICAL_USER_MESSAGES:
+                break
+            skipped_ack = True
+            continue
 
         attributes = detect_subject_aware_attributes(
             message.content,
