@@ -344,6 +344,18 @@ def normalize_context_text(
 
 # Only complete questions may carry an earlier course across languages.
 LOCAL_ENQUIRIES: Dict[str, ContextAttribute] = {
+    "కి ఫీజు ఎంత": "fee",
+    "కు ఫీజు ఎంత": "fee",
+    "కి ఫీజు ఎంత అండి": "fee",
+    "ఫీజు ఎంత కట్టాలండి": "fee",
+    "కోర్స్ ఫీ ఎంత": "fee",
+    "fee ఎంత అండి": "fee",
+    "క్లాసులు ఎప్పుడు మొదలవుతాయి": "schedule",
+    "బ్యాచ్ ఎప్పుడు స్టార్ట్ అవుతుంది": "schedule",
+    "batch ఎప్పుడు మొదలు": "schedule",
+    "కోర్సు ఎంతకాలం": "duration",
+    "ఎన్ని నెలలు అండి": "duration",
+    "course ఎన్ని నెలలు": "duration",
     "ఫీజెంతండి": "fee",
     "ఫీజు ఎంత పడుతుందండి": "fee",
     "ఫీజు ఎంత అయితది": "fee",
@@ -448,6 +460,19 @@ def localized_attribute(text: str) -> Optional[ContextAttribute]:
 
 # Exact spellings only. The organization still supplies the actual subject.
 _TELUGU_COURSES = {"పైథాన్": "python", "పైథన్": "python", "జావా": "java"}
+_TELUGU_SWITCH = re.compile(
+    r"(?:మరి|అయితే|తర్వాత) (జావా|పైథాన్|పైథన్|java|python)(?: (.+))?"
+)
+
+
+def _switch_parts(text: str):
+    match = _TELUGU_SWITCH.fullmatch(text.rstrip("?.!।").strip())
+    if match:
+        name, question = match.groups()
+        return _TELUGU_COURSES.get(name, name), question
+    return None
+
+
 _CONTINUING_ACKS = frozenset({
     "సరే అండి", "సరేనండి", "అర్థమైందండి", "సరే అర్థమైంది",
     "okay got it", "got it thanks", "ठीक है समझ गया", "ठीक है समझ गई",
@@ -455,6 +480,9 @@ _CONTINUING_ACKS = frozenset({
 
 
 def localized_subject_attribute(text: str, subject: str) -> Optional[ContextAttribute]:
+    switch = _switch_parts(text)
+    if switch and switch[0] == normalize_context_text(subject):
+        return localized_attribute(switch[1] or "")
     prefix = normalize_context_text(subject) + " "
     text = text.removeprefix("నేను ")
     if text.startswith(prefix):
@@ -1180,6 +1208,16 @@ def select_safe_subjects(
     spoken_correction = _spoken_correction(normalized, validated_candidates)
     if spoken_correction is not None:
         return spoken_correction
+
+    switch = _switch_parts(normalized)
+    if switch:
+        name, question = switch
+        matches = tuple(item for item in validated_candidates if normalize_context_text(item) == name)
+        if (len(matches) != 1 or set(mentioned) - set(matches)
+                or (question and localized_attribute(question) not in ("fee", "schedule", "duration"))):
+            return SafeSubjectSelection(requires_clarification=True, blocks_history=True,
+                                        reason="unresolved_localized_subject")
+        return SafeSubjectSelection(subjects=matches, reason="localized_enquiry")
 
     # Limit aliases to a complete, single-course localized enquiry. Do not
     # reinterpret a native catalog entry, correction or compound course.
@@ -2163,6 +2201,9 @@ def is_subject_only_topic_switch(
     """
 
     normalized = normalize_context_text(message)
+
+    if _switch_parts(normalized) == (normalize_context_text(subject), None):
+        return True
 
     match = TOPIC_SWITCH_PATTERN.fullmatch(
         normalized

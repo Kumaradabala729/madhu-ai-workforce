@@ -73,6 +73,10 @@ def build():
  <select name="{label}">{opts}<option value="fault">Audio fault</option></select></label>
  <details><summary>Detailed ratings</summary><div>{fields}</div></details></section>""")
         cards.append(f'<article><h2>{index} · {topic.replace("-"," ").title()}</h2>{"".join(controls)}</article>')
+    render(cards, key)
+
+
+def render(cards, key):
     raw=json.dumps(key,sort_keys=True).encode()
     batch=hashlib.sha256(raw).hexdigest()[:12]
     folder=OUT/batch
@@ -91,11 +95,12 @@ footer{position:sticky;bottom:0;background:#10364a;color:white}button{background
 @media(max-width:620px){audio{width:85%}body{padding:7px}}</style>
 <h1>MADHU · Voice study</h1><p>Offline synthetic speech · Fictional information · No microphone</p>
 <p lang="te">ముందు మొదటి మూడు గ్రూపులు వినండి. సహజంగా అనిపించిన తీరుకి పది మార్కుల్లో చెప్పండి.</p>
-<p>Use the same volume throughout. Voices and wording are shuffled within each group. Rate 1 (poor) to 10 (excellent). Leave inapplicable items blank. Save before closing. A saved file can be reloaded on this page.</p>
+<p>Use the same volume throughout. Listen to each version before scoring. Rate 1 (poor) to 10 (excellent). Leave inapplicable items blank. Save before closing. A saved file can be reloaded on this page.</p>
 <form>"""+"".join(cards)+"""<footer><output></output> <button>Save locally</button> <label>Resume <input type=file accept=".json"></label></footer></form>
 <script>
 const batch='"""+batch+"""', form=document.querySelector('form'), fields=[...form.querySelectorAll('select')];
-const progress=()=>document.querySelector('output').textContent=fields.filter(x=>!x.name.includes('-')&&x.value).length+' / 48 overall';
+const overall=fields.filter(x=>!x.name.includes('-'));
+const progress=()=>document.querySelector('output').textContent=overall.filter(x=>x.value).length+' / '+overall.length+' overall';
 document.addEventListener('play',e=>{for(const a of document.querySelectorAll('audio'))if(a!==e.target)a.pause()},true);
 progress();form.addEventListener('change',progress);
 form.querySelector('input').onchange=async e=>{
@@ -113,6 +118,7 @@ form.onsubmit=e=>{e.preventDefault();
 </script></html>"""
     (folder/"Listen.html").write_text(page,"utf8")
     print(batch)
+    return folder
 
 
 if __name__=="__main__":

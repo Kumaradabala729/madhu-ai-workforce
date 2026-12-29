@@ -83,6 +83,27 @@ function showReplyRating(row){
         list.firstElementChild.remove();
     $("turnRatings").hidden=false;
 }
+function reviewInterruption(row){
+    const list=$("interruptList");
+    if(!row.interrupted || !list?.append)return;
+    const label=document.createElement("label");
+    label.style.display="block";
+    label.dataset.turn=String(row.turn);
+    label.textContent="Turn "+row.turn+" · "+Math.round(row.endpoint-row.onset)+" ms ";
+    const select=document.createElement("select");
+    const options=[["","Unsure"],["stop","I said stop or వద్దు"],
+        ["question","I spoke to Maya"],["noise","I didn’t speak"]];
+    for(const [value,title] of options)select.add(new Option(title,value));
+    select.onchange=()=>{
+        if(["stop","question","noise"].includes(select.value))row.interruptionLabel=select.value;
+        else delete row.interruptionLabel;
+    };
+    label.append(select);
+    list.append(label);
+    while(list.firstElementChild && Number(list.firstElementChild.dataset.turn)<records[0].turn)
+        list.firstElementChild.remove();
+    $("interruptReview").hidden=false;
+}
 function clearChoice(){
     $("feeChoice").hidden=true;
     for(const id of ["pythonFee","javaFee","skipFee"])$(id).onclick=null;
@@ -194,6 +215,7 @@ async function respond(pcm,endpoint,clipped){
     // A timeout, cancellation or unrecognized correction must retire old fees.
     history=[];
     row.endpoint=endpoint;
+    if(kavithaTelugu())reviewInterruption(row);
     const seconds=Math.max(0,endpoint-row.onset)/1000;
     $("span").textContent=(row.interrupted?"During playback":"Outside playback")+
         " · detected span "+seconds.toFixed(2)+" s"+
@@ -203,6 +225,10 @@ async function respond(pcm,endpoint,clipped){
     const controller=request=new AbortController();
     const start=performance.now();
     const timeout=setTimeout(()=>controller.abort(),15000);
+    const progress=sarvamTrial?setTimeout(()=>{
+        if(request===controller && session && row.turn===turn && !controller.signal.aborted)
+            state("మీ ప్రశ్న అర్థం చేసుకోవడానికి కాస్త సమయం పడుతోంది.");
+    },1500):null;
     try{
         if(sarvamTrial && !$("consent").checked){closeSession();return}
         state(sarvamTrial?"Recognizing with Sarvam":"Recognizing locally");
@@ -228,6 +254,9 @@ async function respond(pcm,endpoint,clipped){
         if(controller.signal.aborted)throw Error("Expired turn");
         Object.assign(row,info.metrics,{responseMs:performance.now()-start,route:info.route});
         if(info.route==="stop")history=[];
+        else if(kavithaTelugu() && info.route==="fee_unavailable" &&
+                info.topic==="Java" && info.clip==="kavitha-repair")
+            history=["java_fee_unavailable"];
         else if(info.route==="clarify"&&info.metrics?.clarification==="course_unresolved")
             history=["awaiting_fee_course"];
         else if(["python","python_fee","fee_unavailable","installments","ack"].includes(info.route)
@@ -246,7 +275,16 @@ async function respond(pcm,endpoint,clipped){
             [clip,$("response").textContent]=kavithaPlayback(info);
             row.voice="kavitha";
             if(clip!==info.clip){
-                const offerExamples=info.route==="clarify" && !row.stopCue &&
+                // A short ambiguous interruption is still a miss. Do not speak
+                // over the next turn or resume an old price without a request.
+                const brief=row.interrupted && seconds>0 && seconds<.18 &&
+                    row.route==="clarify" && row.clarification==="request_unresolved" &&
+                    row.stopCue===false && row.courseCue===false && row.feeCue===false;
+                if(brief){
+                    row.briefInterruption=true;
+                    $("response").textContent="మీ మాట స్పష్టంగా వినిపించలేదండి. మళ్లీ చెప్తారా?";
+                }
+                const offerExamples=!brief && info.route==="clarify" && !row.stopCue &&
                     (row.feeCue===true || row.courseCue===true ||
                      previous==="awaiting_fee_course" || session.lastFallback);
                 if(offerExamples && history.length===0){
@@ -255,7 +293,7 @@ async function respond(pcm,endpoint,clipped){
                         ? "కోర్సు పేరు వినిపించింది. ఫీజు తెలుసుకోవాలంటే కింద కోర్సు ఎంచుకోండి లేదా పూర్తి ప్రశ్న అడగండి."
                         : "మీ ప్రశ్న అర్థం కాలేదండి. మళ్లీ అడగండి. ఫీజు తెలుసుకోవాలంటే కింద కోర్సు ఎంచుకోండి.";
                 }
-                if(info.route==="clarify" && session.lastFallback){
+                if(info.route==="clarify" && (brief || session.lastFallback)){
                     row.visualFallback=true;
                     delete row.voice;
                     clip=null;
@@ -283,7 +321,7 @@ async function respond(pcm,endpoint,clipped){
                 "Recognition unavailable · "+row.failure);
         }else row.discarded=true;
     }finally{
-        pcm.fill(0);clearTimeout(timeout);
+        pcm.fill(0);clearTimeout(timeout);clearTimeout(progress);
         if(request===controller){
             request=null;
             if(session&&row.turn===turn)$("lang").disabled=false;
@@ -350,6 +388,30 @@ $("prepare").onclick=async()=>{
         }
     }
 };
+async function prepareTrial(s){
+    const controller=preparing=new AbortController();
+    const timer=setTimeout(()=>controller.abort(),15000);
+    const began=performance.now();
+    state("Preparing on this laptop · microphone off");
+    try{
+        const response=await fetch("prepare",{method:"POST",body:new Uint8Array(0),
+            signal:controller.signal,credentials:"omit",redirect:"error",
+            headers:{"X-Lab":location.pathname.split("/")[1],"X-Trial-Consent":"saaras-te",
+                "Content-Type":"application/octet-stream"}});
+        if(!response.ok || (await response.json()).ready!==true)throw Error();
+        if(session!==s || preparing!==controller || controller.signal.aborted || !$("consent").checked)
+            throw Error();
+        preparation.push({elapsedMs:performance.now()-began,localSetup:true});
+        if(preparation.length>20)preparation.shift();
+        return true;
+    }catch{
+        if(session===s)closeSession("Trial setup unavailable · microphone off");
+        return false;
+    }finally{
+        clearTimeout(timer);
+        if(preparing===controller)preparing=null;
+    }
+}
 $("start").onclick=async()=>{
     if(session||preparing)return;
     if(sarvamTrial){
@@ -362,6 +424,8 @@ $("start").onclick=async()=>{
         const ctx=s.context=new AudioContext({sampleRate:16000});
         if(ctx.sampleRate!==16000)throw Error("Unsupported rate");
         await ctx.resume();
+        if(session!==s)return;
+        if(sarvamTrial && !await prepareTrial(s))return;
         if(session!==s)return;
         const src=URL.createObjectURL(new Blob([worklet],{type:"application/javascript"}));
         try{await ctx.audioWorklet.addModule(src)}finally{URL.revokeObjectURL(src)}

@@ -45,6 +45,7 @@ def test_kavitha_only_handles_complete_reviewed_turns(text, clip):
 @pytest.mark.parametrize("text", [
     "Java", "next Java", "what about Java?", "మరి జావా?", "మరిజావా",
     "నెక్స్ట్ జావా", "జావాకి ఎంత అండి?", "జావా ఫీజు", "Java-కి ఎంత అండి?",
+    "మరి జావా ఫీజు ఎంత?", "next Java course fee", "మరి Java కి ఫీజు ఎంతండీ?",
 ])
 def test_java_followup_replaces_python_without_reusing_its_price(text):
     for previous in ("Python", "Java", live["PENDING_FEE"]):
@@ -63,6 +64,21 @@ def test_short_java_followup_does_not_guess_or_override_protected_requests(text)
     assert reply("Java", "unknown", *fallback) == fallback
     for route in ("stop", "complaint", "human_escalation", "ack"):
         assert reply("next Java", "Python", route, None, "unknown") == (route, None, "unknown")
+
+
+@pytest.mark.parametrize("text", ["ఒకేసారి అంత కట్టడం కష్టం అండి", "ఒక్కేసారి అంత కట్టడం కష్టమండి",
+                                   "వాయిదాల్లో కట్టొచ్చా అండి?"])
+def test_java_payment_concern_needs_prior_unavailable_reply_and_never_promises_terms(text):
+    reply = live["kavitha_reply"]
+    fallback = ("clarify", "te-clarify", "unknown")
+    assert reply(text, "Java", *fallback, after_java_fee=True) == (
+        "payment_concern", "kavitha-empathy", "unknown")
+    assert reply(text, "Java", *fallback) == fallback
+    assert reply(text, "unknown", *fallback, after_java_fee=True) == fallback
+    for suffix in (" వద్దు", " refund", " Python"):
+        assert reply(text + suffix, "Java", *fallback, after_java_fee=True) == fallback
+    for route in ("stop", "ack", "human_escalation", "complaint"):
+        assert reply(text, "Java", route, None, "unknown", after_java_fee=True)[0] == route
 
 
 def test_kavitha_correction_requires_exact_question_and_prior_java():
@@ -227,6 +243,7 @@ def test_stop_precedes_business_action():
     "పైథాన్ కోర్స్ ఫీస్ ఎంతండి?", "Python కోర్సుకు ఫీజు ఎంతండీ",
     "పైథాన్ ఫీజు ఎంత", "పైథాన్ కోర్సు ఫీజు ఎంత?",
     "పైథాన్ కోస్ ఫీస్ ఎంతండి", "పైథాన్ ఫిజు ఎంత", "Python fee-ju.",
+    "పైథాన్ కి ఫీజు ఎంత?", "Python కి ఫీజు ఎంత?", "Python-కు ఫీజు ఎంత?",
 ])
 def test_direct_telugu_fee_with_polite_endings(question):
     from app.services.intent_detection import detect_intent
@@ -242,6 +259,8 @@ def test_direct_telugu_fee_with_polite_endings(question):
 @pytest.mark.parametrize("text", [
     "పైథాన్ కాదు జావా ఫీజు ఎంత", "పైథాంగ్ కోర్స్ ఫీస్ ఎంతండి",
     "Python, Java feeju", "Python fee-ju refund", "Python ఫిజు వద్దు",
+    "Python కి Java ఫీజు ఎంత?", "Python- కి ఫీజు ఎంత?", "పైథమ్ కి ఫీజు ఎంత?",
+    "Python కి ఫీజు రిఫండ్", "Java కి ఫీజు వద్దు",
     "పైథమ్ కోర్సు ఫిజు ఎంత", "ఫీజు కొంచెం తగ్గించగలరా", "ఫీజు ఎంత అండి",
     "పైథాన్ కోర్సు ఫీజు ఎంత అండి వద్దు", "పైథాన్ లేదా జావా ఫీజు ఎంత?"
 ])
@@ -249,7 +268,8 @@ def test_ambiguous_or_compound_speech_never_rewritten(text):
     assert live["normalize_direct_fee"](text, "te") == text
 
 
-@pytest.mark.parametrize("text", ["జావా కోర్సు ఫీజు ఎంత అండి?", "Java, feeju."])
+@pytest.mark.parametrize("text", ["జావా కోర్సు ఫీజు ఎంత అండి?", "Java, feeju.",
+                                  "జావా కి ఫీజు ఎంత?", "Java కి ఫీజు ఎంత?", "జావా-కు ఫీజు ఎంత?"])
 def test_other_course_does_not_get_python_fee(text):
     assert live["normalize_direct_fee"](text, "te") == "Java course fee"
     assert live["normalize_direct_fee"](text, "hi") == text

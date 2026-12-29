@@ -21,6 +21,7 @@ _SWITCH = {
 _REPAIR = ("i meant", "didn't ask", "not what i asked", "say that again", "couldn't hear",
            "కాదు", "కాదండి", "వినిపించలేదు", "అర్థం కాలేదు", "ఇంకోసారి", "మళ్ళీ")
 _CONCERN = ("worried", "too expensive", "can't afford", "upset", "టెన్షన్", "ఇబ్బంది",
+            "కట్టడం కష్ట", "చెల్లించడం కష్ట", "ఆందోళన", "కట్టలేను", "కోపంగా",
             "భయంగా", "బడ్జెట్", "ఖరీదు")
 _ASK_TO_SPEAK = frozenset({
     "మీతో మాట్లాడొచ్చా", "మీతో ఒక్క నిమిషం మాట్లాడొచ్చా", "ఒక్క నిమిషం మాట్లాడొచ్చా",
@@ -89,7 +90,8 @@ def plan_delivery(message: str, history: Sequence[LLMMessage], intent: str = "",
         language = "other"
     last = next((_normalize(m.content) for m in reversed(history) if m.role == "user"), "")
     repeated = bool(text and last == text)
-    if text in {"no thanks", "stop", "not interested", "వద్దు", "ఇగ వద్దు", "ఆపండి", "దయచేసి ఆపండి"}:
+    if text in {"no thanks", "stop", "not interested", "వద్దు", "ఇగ వద్దు", "ఆపండి", "దయచేసి ఆపండి",
+                "వద్దండి", "ఇక చాలు", "ఇప్పుడు మాట్లాడలేను", "మళ్లీ కాల్ చేయకండి", "ఇంక కాల్ చేయొద్దు"}:
         strategy = "close"
     elif intent == "human_escalation":
         strategy = "handoff"

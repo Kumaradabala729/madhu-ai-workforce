@@ -2,21 +2,95 @@ const {test}=require("node:test");
 const assert=require("node:assert/strict");
 const vm=require("node:vm");
 const source=require("node:fs").readFileSync(require("node:path").join(__dirname,"../scripts/day88_live.js"),"utf8");
-function lab(){
+function lab(trial=false){
     const el={},downloads=[];
+    if(trial)el.consent={type:"checkbox",checked:false};
     let serial=0;
     const ctx=vm.createContext({
         crypto:{randomUUID:()=>String(++serial)},performance:{now:()=>100},
         document:{getElementById:id=>el[id]??={},addEventListener(){},createElement:()=>({click(){}})},
         window:{addEventListener(){}},setTimeout(){},clearTimeout(){},Blob,AbortController,
         location:{pathname:"/local/"},
-        URL:{createObjectURL(blob){downloads.push(blob)}},
-        Audio:class {play(){return Promise.resolve()}pause(){}removeAttribute(){}load(){}}
+        URL:{createObjectURL(blob){downloads.push(blob);return "blob:mock"},revokeObjectURL(){}},
+        Audio:class {constructor(src){this.src=src}play(){return Promise.resolve()}pause(){}removeAttribute(){}load(){}}
     });
     const run=code=>vm.runInContext(code,ctx);
     run(source+"\nsession={};capture=1;");
     return {run,downloads,el};
 }
+test("trial prepares only after consent and stops before microphone on setup failure",async()=>{
+    const {run,el}=lab(true);
+    run(`session=null; globalThis.calls=[];
+        globalThis.AudioContext=class{constructor(){this.sampleRate=16000}
+          async resume(){} async close(){}};
+        globalThis.fetch=async(url,opts)=>{
+            calls.push([url,opts.body.byteLength,opts.headers["X-Trial-Consent"]]);
+            return {ok:false}
+        }`);
+    await el.start.onclick();
+    assert.equal(run("calls.length"),0);
+    el.consent.checked=true;
+    await el.start.onclick();
+    assert.equal(run("JSON.stringify(calls)"),'[["prepare",0,"saaras-te"]]');
+    assert.equal(run("session===null && preparing===null"),true);
+    assert.match(el.status.textContent,/setup unavailable/);
+});
+test("trial cancellation rejects a delayed ready response",async()=>{
+    const {run}=lab(true);
+    run(`$("consent").checked=true;
+        globalThis.fetch=()=>new Promise(resolve=>globalThis.done=resolve);
+        globalThis.pending=prepareTrial(session);closeSession();
+        done({ok:true,json:async()=>({ready:true})})`);
+    assert.equal(await run("pending"),false);
+    assert.equal(run("preparation.length"),0);
+});
+test("consented trial prepares before audio capture and releases it on revocation",async()=>{
+    const {run,el}=lab(true);
+    run(`session=null;$("consent").checked=true;
+        globalThis.events=[];
+        globalThis.AudioContext=class{
+            constructor(){this.sampleRate=16000;this.audioWorklet={addModule:async()=>{}}}
+            async resume(){} async close(){}
+            createMediaStreamSource(){return {connect(){},disconnect(){}}}
+        };
+        globalThis.AudioWorkletNode=class{constructor(){this.port={}}disconnect(){}};
+        globalThis.segmenter=()=>({});
+        globalThis.fetch=async(url,opts)=>{
+            events.push([url,opts.body.byteLength]);
+            return {ok:true,json:async()=>({ready:true})}
+        };
+        globalThis.navigator={mediaDevices:{getUserMedia:async()=>{
+            events.push("capture");
+            return {getTracks:()=>[{stop:()=>events.push("released")}]}
+        }}};`);
+    await el.start.onclick();
+    assert.equal(run("JSON.stringify(events)"),'[["prepare",0],"capture"]');
+    assert.equal(run("preparation[0].localSetup"),true);
+    el.consent.checked=false;
+    el.consent.onchange();
+    assert.equal(run("events.at(-1)"),"released");
+    assert.equal(run("session"),null);
+});
+test("Java fee reply allows one payment concern and retires the fee before stop",async()=>{
+    const {run}=lab();
+    run(`$("kavitha").hidden=false;$("lang").value="te";
+        globalThis.sent=[];globalThis.answers=[
+            ["python_fee","Python","kavitha-fee"],
+            ["fee_unavailable","Java","kavitha-repair"],
+            ["payment_concern","unknown","kavitha-empathy"],
+            ["stop","unknown",null]];
+        globalThis.fetch=async(url,opts)=>{
+            sent.push(opts.headers["X-Topic"]);
+            const [route,topic,clip]=answers.shift();
+            return {ok:true,json:async()=>({turn,topic,route,clip,metrics:{}})}
+        }`);
+    for(let i=0;i<4;i++){
+        await run("recordStart(10);respond(new Int16Array(320),50,false)");
+        if(i===2)assert.equal(run("player.src"),"clip/kavitha-empathy");
+    }
+    assert.equal(run("JSON.stringify(sent)"),'["unknown","Python","java_fee_unavailable","unknown"]');
+    assert.equal(run("player===null&&!history.length"),true);
+});
 test("Kavitha review starts on playback once, retains only a bounded rating and clears on skip",async()=>{
  const {run,el}=lab();
  run(`$("kavitha").hidden=false;$("lang").value="te";
@@ -38,6 +112,46 @@ test("Kavitha review starts on playback once, retains only a bounded rating and 
     run(`labels[0].select.value="${value}";labels[0].select.onchange()`);
     assert.equal(run("records[0].replyRating"),["2","4"].includes(value)?Number(value):undefined);
  }
+});
+test("an interruption review can distinguish an attempted stop from noise without routing it",()=>{
+    const {run}=lab();
+    run(`globalThis.Option=class {};
+        document.createElement=()=>({style:{},dataset:{},add(){},append(x){this.select=x}});
+        globalThis.labels=[];$("interruptList").append=x=>labels.push(x);
+        history=["Python"];
+        globalThis.r={onset:1,endpoint:138,turn:1,interrupted:false,route:"clarify"};
+        reviewInterruption(r);r.interrupted=true;reviewInterruption(r)`);
+    assert.equal(run("labels.length"),1);
+    for(const value of ["stop","noise","question","private",""]){
+        run(`labels[0].select.value="${value}";labels[0].select.onchange()`);
+        assert.equal(run("r.interruptionLabel"),["stop","noise","question"].includes(value)?value:undefined);
+        assert.equal(run("r.route"),"clarify");
+        assert.equal(run("history[0]"),"Python");
+    }
+});
+test("only a short unresolved interruption with no cues gets the quiet prompt",async()=>{
+    for(const [span,interrupted,route,courseCue,quiet] of [
+        [137,true,"clarify",false,true],[180,true,"clarify",false,false],
+        [137,false,"clarify",false,false],[137,true,"clarify",true,false],
+        [137,true,"stop",false,false]
+    ]){
+        const {run,el}=lab();
+        run(`$("lang").value="te";$("kavitha").hidden=false;
+            history=["Java"];recordStart(10);records[0].interrupted=${interrupted};
+            globalThis.fetch=async()=>({ok:true,json:async()=>({turn,topic:"unknown",
+                route:"${route}",clip:${route==="stop"?"null":'"te-clarify"'},
+                metrics:{clarification:"request_unresolved",courseCue:${courseCue},
+                feeCue:false,stopCue:${route==="stop"}}})})`);
+        await run(`respond(new Int16Array(320),${span+10},false)`);
+        assert.equal(run("!!records[0].briefInterruption"),quiet);
+        assert.equal(run("player===null"),quiet||route==="stop");
+        assert.equal(run("history.length"),0);
+        if(quiet){
+            assert.match(el.response.textContent,/స్పష్టంగా/);
+            assert.equal(run("records[0].route"),"clarify");
+            assert.equal(run("records[0].choiceOffered"),undefined);
+        }
+    }
 });
 test("optional introduction labels never supply a course, personal text or an answer",async()=>{
  const {run,el,downloads}=lab();

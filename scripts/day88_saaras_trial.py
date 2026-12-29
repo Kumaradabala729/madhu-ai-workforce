@@ -2,6 +2,7 @@
 import json
 import re
 import sys
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -16,32 +17,66 @@ ENDPOINT = "https://api.sarvam.ai/speech-to-text"
 class Saaras:
     def __init__(self, key):
         self.key = key
+        self.client = None
+
+    def prepare(self):
+        # Only construct the transport in the child. No socket opens until POST.
+        import httpx
+        if self.client is None:
+            self.client = httpx.Client(trust_env=False, follow_redirects=False, timeout=7,
+                                       limits=httpx.Limits(max_connections=1, keepalive_expiry=30))
+
+    def close(self):
+        if self.client is not None:
+            self.client.close()
+            self.client = None
 
     def transcribe(self, request, *, audio_metadata):
-        import httpx
         from app.core.voice_exceptions import VoiceNoSpeechError
         if request.language != "te" or not 0 < audio_metadata.duration_seconds <= 8:
             raise ValueError("Outside trial scope")
-        with httpx.Client(trust_env=False, follow_redirects=False, timeout=7) as client:
-            response = client.post(
+        self.prepare()
+        started = time.perf_counter()
+        phases = {}
+
+        def measure(event, _info):
+            # Never retain event payloads, request headers, audio or response data.
+            for suffix, name in (("send_request_body.complete", "uploadEndMs"),
+                                 ("receive_response_headers.complete", "headersAtMs")):
+                if event.endswith(suffix):
+                    phases[name] = round((time.perf_counter() - started) * 1000, 1)
+
+        try:
+            response = self.client.post(
                 ENDPOINT, headers={"api-subscription-key": self.key},
+                extensions={"trace": measure},
                 data={"model": "saaras:v4", "language_code": "te-IN", "mode": "codemix"},
                 files={"file": ("sample.wav", request.audio_data, "audio/wav")})
             if response.status_code != 200 or len(response.content) > 65536:
                 raise RuntimeError("Speech unavailable")
             text = json.loads(response.content)["transcript"]
+        finally:
+            self.client.cookies.clear()
         if not isinstance(text, str) or len(text) > 1024:
             raise ValueError("Invalid speech result")
         if not text.strip():
             raise VoiceNoSpeechError()
-        return SimpleNamespace(text=text.strip())
+        phases["httpMs"] = round((time.perf_counter() - started) * 1000, 1)
+        return SimpleNamespace(text=text.strip(), timings=phases)
 
 
 class Trial(lab.Recognizer):
+    # Bound each complete exchange, even when multiple HTTP phases stall.
+    turn_timeout = 5
     def __init__(self, key, reservation):
         super().__init__(True, Saaras(key))
         self.reservation = reservation
         self.remaining = MAX_TURNS
+
+    def prepare(self):
+        if not self.remaining or (self.remaining == MAX_TURNS and self.reservation.exists()):
+            return {"failure": "trial_limit"}
+        return super().prepare()
 
     def __call__(self, item):
         pcm, lang, _, _ = item
