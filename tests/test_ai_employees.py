@@ -59,6 +59,7 @@ def make_employee(
         language=language,
         status=status,
         personality=personality,
+        voice_preference=None,
         system_prompt=system_prompt,
         responsibilities=responsibilities,
         communication_tone=communication_tone,

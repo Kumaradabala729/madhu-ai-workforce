@@ -23,7 +23,7 @@ from app.services.conversation_context import (
 
 TEST_DATABASE_NAME = "madhu_action_test"
 
-EXPECTED_REVISION = "b62e4f8c1a39"
+EXPECTED_REVISION = "e107108109aa"
 
 
 # --------------------------------------------------

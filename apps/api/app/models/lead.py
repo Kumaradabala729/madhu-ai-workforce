@@ -4,6 +4,7 @@ from datetime import datetime
 from typing import Optional
 
 from sqlalchemy import (
+    CheckConstraint,
     DateTime,
     ForeignKey,
     Index,
@@ -21,8 +22,16 @@ from app.db.base import Base
 
 class Lead(Base):
     __tablename__ = "leads"
+    contact_permission: Mapped[str] = mapped_column(String(16), default="unknown", server_default="unknown")
+    permission_reference: Mapped[Optional[str]] = mapped_column(String(120))
 
     __table_args__ = (
+        CheckConstraint(
+            "contact_permission IN ('blocked','unknown') OR "
+            "(contact_permission IN ('email','whatsapp','call') AND "
+            "permission_reference IS NOT NULL AND length(trim(permission_reference)) > 0)",
+            name="ck_lead_permission",
+        ),
         Index(
             "ix_lead_org_status_created",
             "organization_id",

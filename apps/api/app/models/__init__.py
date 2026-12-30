@@ -39,3 +39,4 @@ __all__ = [
     "AIAction",
 ]
 from app.models.customer_voice_rate_limit import CustomerVoiceRateLimit
+from app.models.campaign_plan import CampaignPlan

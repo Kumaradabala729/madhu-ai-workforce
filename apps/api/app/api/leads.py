@@ -124,6 +124,7 @@ def serialize_lead(lead: Lead) -> dict:
         "name": lead.name,
         "email": lead.email,
         "phone": lead.phone,
+        "contact_permission": lead.contact_permission,
         "company": lead.company,
         "status": lead.status,
         "source": lead.source,
@@ -156,6 +157,7 @@ def get_lead(
     db: Session,
     organization_uuid: uuid.UUID,
     lead_uuid: uuid.UUID,
+    lock: bool = False,
 ) -> Lead:
     """Retrieve a lead belonging to the specified organization."""
     statement = select(Lead).where(
@@ -163,6 +165,8 @@ def get_lead(
         Lead.organization_id == organization_uuid,
     )
 
+    if lock:
+        statement = statement.with_for_update()
     lead = db.execute(statement).scalar_one_or_none()
 
     if lead is None:
@@ -459,7 +463,7 @@ def update_lead(
     )
     lead_uuid = validate_lead_id(lead_id)
 
-    lead = get_lead(db, organization_uuid, lead_uuid)
+    lead = get_lead(db, organization_uuid, lead_uuid, lock=True)
 
     updates = request.model_dump(exclude_unset=True)
 
@@ -512,6 +516,9 @@ def update_lead(
     try:
         for field, value in changed_fields.items():
             setattr(lead, field, value)
+        if {"email", "phone"} & changed_fields.keys() and lead.contact_permission != "blocked":
+            lead.contact_permission = "unknown"
+            lead.permission_reference = None
 
         scoring_fields = {
             "email",

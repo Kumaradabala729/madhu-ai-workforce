@@ -23,6 +23,7 @@ from app.api.customer_sessions import router as customer_sessions_router
 from app.api.members import router as members_router
 from app.api.ai_employees import router as ai_employees_router
 from app.api.leads import router as leads_router
+from app.api.workspace import router as workspace_router
 from app.api.follow_ups import router as follow_ups_router
 from app.api.notifications import router as notifications_router
 from app.api.knowledge_base import router as knowledge_base_router
@@ -49,6 +50,7 @@ app.include_router(customer_language_confirmations.router)
 from app.api import customer_voice
 app.include_router(customer_voice.router)
 app.include_router(leads_router)
+app.include_router(workspace_router)
 app.include_router(follow_ups_router)
 app.include_router(notifications_router)
 app.include_router(worker_health_router)

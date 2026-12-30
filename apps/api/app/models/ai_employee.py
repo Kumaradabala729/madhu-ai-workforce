@@ -10,6 +10,7 @@ from app.db.base import Base
 
 class AIEmployee(Base):
     __tablename__ = "ai_employees"
+    voice_preference: Mapped[Optional[str]] = mapped_column(String(24))
 
     __table_args__ = (
         UniqueConstraint(

@@ -60,6 +60,7 @@ def serialize_employee(employee: AIEmployee) -> dict:
         "role": employee.role,
         "description": employee.description,
         "language": employee.language,
+        "voice_preference": employee.voice_preference,
         "status": employee.status,
         "personality": employee.personality,
         "system_prompt": employee.system_prompt,
@@ -249,6 +250,7 @@ def create_ai_employee(
         ) from exc
 
     employee = AIEmployee(
+        voice_preference=request.voice_preference,
         organization_id=organization_uuid,
         name=name,
         role=role,

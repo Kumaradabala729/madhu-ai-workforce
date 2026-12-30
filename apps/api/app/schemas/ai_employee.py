@@ -1,9 +1,10 @@
-from typing import Optional
+from typing import Literal, Optional
 
 from pydantic import BaseModel, ConfigDict, Field
 
 
 class AIEmployeeCreateRequest(BaseModel):
+    voice_preference: Optional[Literal["kavitha", "unassigned"]] = None
     name: str = Field(min_length=1, max_length=100)
     role: str = Field(default="sales", min_length=1, max_length=50)
     description: Optional[str] = None
@@ -33,6 +34,7 @@ class AIEmployeeCreateRequest(BaseModel):
 
 
 class AIEmployeeUpdateRequest(BaseModel):
+    voice_preference: Optional[Literal["kavitha", "unassigned"]] = None
     name: Optional[str] = Field(
         default=None,
         min_length=1,

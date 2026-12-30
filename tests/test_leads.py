@@ -62,6 +62,8 @@ def make_lead(
         notes=notes,
         score=40,
         score_category="warm",
+        contact_permission="unknown",
+        permission_reference=None,
         score_reasons=[
             "Email available (+15)",
             "Phone available (+15)",

@@ -36,7 +36,7 @@ from app.services.action_persistence import (
 
 TEST_DATABASE_NAME = "madhu_action_test"
 
-EXPECTED_REVISION = "b62e4f8c1a39"
+EXPECTED_REVISION = "e107108109aa"
 
 CUSTOMER_CONTENT = "What is the Python course fee?"
 
@@ -922,3 +922,53 @@ def test_repeated_action_reuses_existing_record(
         db,
         resources.message.id,
     ) == 1
+
+
+def test_workspace_import_consent_and_plan_isolation(db):
+    from fastapi import HTTPException
+    from app.api import workspace as api
+    from app.models.lead import Lead
+
+    owner = SimpleNamespace(organization_id=create_organization(db).id)
+    other = SimpleNamespace(organization_id=create_organization(db).id)
+    csv = "name,email\nDemo,demo@example.org"
+    request = api.Import(text=csv, commit=False)
+    assert api.import_leads(request, owner, db) == {"count": 1, "saved": False}
+    scope = Lead.organization_id == owner.organization_id
+    assert db.scalar(select(Lead).where(scope)) is None
+    request.commit = True
+    api.import_leads(request, owner, db)
+    with pytest.raises(HTTPException) as duplicate:
+        api.import_leads(request, owner, db)
+    assert duplicate.value.status_code == 409
+    lead = db.scalar(select(Lead).where(scope))
+    assert lead.contact_permission == "unknown"
+
+    plan = api.Plan(name="Demo", channel="email", segment="new",
+                    scheduled_at=datetime.now(timezone.utc)+timedelta(days=1))
+    api.create_plan(plan, owner, db)
+
+    def current():
+        return api.plans(1, 20, owner, db)["plans"][0]
+
+    assert current()["eligible"] == 0
+    assert api.plans(1, 20, other, db)["total"] == 0
+    grant = api.Permission(channel="email", reference="test-evidence")
+    with pytest.raises(HTTPException) as denied:
+        api.permission(lead.id, grant, other, db)
+    assert denied.value.status_code == 404
+    with pytest.raises(HTTPException) as missing:
+        api.permission(lead.id, api.Permission(channel="email"), owner, db)
+    assert missing.value.status_code == 422
+    api.permission(lead.id, grant, owner, db)
+    assert current()["eligible"] == 1
+    api.permission(lead.id, api.Permission(channel="blocked"), owner, db)
+    assert current()["eligible"] == 0
+    with pytest.raises(HTTPException) as blocked:
+        api.permission(lead.id, grant, owner, db)
+    assert blocked.value.status_code == 409
+    with pytest.raises(HTTPException) as foreign:
+        api.cancel(current()["id"], other, db)
+    assert foreign.value.status_code == 404
+    api.cancel(current()["id"], owner, db)
+    assert current()["cancelled"]
