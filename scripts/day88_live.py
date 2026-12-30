@@ -117,6 +117,18 @@ def normalize_direct_fee(text, language, previous="unknown"):
     return text
 
 
+# Exact reviewed refusals. A general stop still ends this call without guessing
+# whether the caller intended a permanent contact preference change.
+REFUSALS = frozenset({
+    "మళ్లీ కాల్ చేయకండి", "మళ్ళీ కాల్ చేయకండి", "ఇంక కాల్ చేయొద్దు",
+    "ఇక నాకు ఫోన్ చేయకండి", "నాకు మళ్లీ ఫోన్ చేయకండి", "మళ్ళీ call చేయకండి",
+    "don't call me again", "do not call me again", "stop calling me",
+})
+
+def refuses_contact(text):
+    return " ".join(text.casefold().strip(" .!?।").split()) in REFUSALS
+
+
 def route(text, intent, language, topic):
     """Only return keys of pre-checked synthetic replies. Never execute actions."""
     text = " ".join(text.casefold().strip(" .!?।").split())
@@ -174,7 +186,9 @@ def kavitha_reply(text, previous, action, clip, topic, *, after_java_fee=False):
     if spoken in {"నాకు కోడింగ్ కొత్త", "నాకు కోడింగ్ కొత్త అండి", "నాకు coding కొత్త అండి",
                   "నాకు coding కొత్త", "కోడింగ్ నాకు కొత్త", "నాకు కోడింగ్ రాదు"}:
         return "beginner", "kavitha-mixed", "unknown"
-    if re.fullmatch(
+    # The 8 kHz synthetic caller produced this exact final-word substitution.
+    # Limit it to a non-committal empathy reply in an existing fee context.
+    if spoken == "ఒకేసారి అంత కట్టడం కష్టం అంది" or re.fullmatch(
         r"(?:(?:ఒకేసారి|ఒక్కేసారి) (?:అంత )?కట్టడం కష్ట(?:ం(?: అండ[ిీ])?|మండ[ిీ])"
         r"|(?:వాయిదాల(?:లో|్లో|ో)|emi లో|installments లో) కట్టొచ్చా(?: అండ[ిీ]|ండ[ిీ])?"
         r"|ఒకేసారి అంత కట్టలేను|మొత్తం ఒకేసారి కట్టలేను|ఒకేసారి చెల్లించడం కష్టం)", spoken
@@ -302,6 +316,9 @@ def recognize_turns(pipe, kavitha=False, engine=None):
             if kavitha and lang == "te":
                 action, clip, topic = kavitha_reply(text, reply_context, action, clip, topic,
                                                     after_java_fee=after_java_fee)
+            refusal = lang == "te" and refuses_contact(result.text)
+            if refusal:
+                action, clip, topic = "stop", None, "unknown"
             ended = time.perf_counter()
             cues = lab_cues(result.text) if kavitha and lang == "te" else {}
             if engine is not None:
@@ -311,6 +328,7 @@ def recognize_turns(pipe, kavitha=False, engine=None):
                     if type(value) in (float, int) and 0 <= value <= 12000:
                         cues[key] = value
             pipe.send(dict(route=action,clip=clip,turn=turn,topic=topic,
+                       **({"refuses_contact": True} if refusal else {}),
                        metrics=dict(**cues,cold=cold,trimmedMs=trimmed_ms,
                                     clarification=clarification_reason(intent,topic) if action=="clarify" else None,
                                     sttMs=1000*(recognized-start),
